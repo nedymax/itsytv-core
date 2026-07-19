@@ -96,6 +96,10 @@ public final class AppleTVManager {
     public var installedApps: [(bundleID: String, name: String)] = []
     public var keyboardFocused = false
     public var mrpManager = MRPManager()
+    /// Whether the optional AirPlay/MRP metadata tunnel is ready. Companion
+    /// remote commands remain available when this is `false`.
+    public private(set) var isMRPConnected = false
+    public private(set) var mrpConnectionError: String?
     public var keyboardBlinkButton: CompanionButton = .select
     public var keyboardBlinkCounter = 0
     public var keyboardToggleCounter = 0
@@ -118,6 +122,9 @@ public final class AppleTVManager {
     private var pendingCompanionCommands: [() -> Void] = []
     private var mrpRetryCount = 0
     private static let maxMRPRetries = 3
+    private var mrpRetryWorkItem: DispatchWorkItem?
+    private var mrpRetryID: UUID?
+    private var mrpConnectionGeneration: UInt64 = 0
     private var isReconnecting = false
     private var companionRetryCount = 0
     private static let maxCompanionRetries = 3
@@ -241,7 +248,13 @@ public final class AppleTVManager {
 
     private func disconnect(clearPendingCommands: Bool) {
         connection?.stopTextInput()
+        mrpConnectionGeneration &+= 1
+        mrpRetryWorkItem?.cancel()
+        mrpRetryWorkItem = nil
+        mrpRetryID = nil
         mrpManager.disconnect()
+        isMRPConnected = false
+        mrpConnectionError = nil
         connection?.disconnect()
         connection = nil
         connectionStatus = .disconnected
@@ -900,28 +913,39 @@ public final class AppleTVManager {
 
         // AirPlay runs on port 7000 on the same host as companion-link
         let airplayPort: UInt16 = 7000
+        let generation = mrpConnectionGeneration
         let attempt = mrpRetryCount + 1
         log.info("Starting MRP via AirPlay tunnel: \(device.host):\(airplayPort) (attempt \(attempt))")
         mrpManager.onDisconnect = { [weak self] error in
-            guard let self else { return }
-            if self.connectionStatus == .connected {
-                if self.mrpRetryCount < Self.maxMRPRetries {
-                    self.mrpRetryCount += 1
-                    log.info("MRP tunnel lost — retrying (\(self.mrpRetryCount)/\(Self.maxMRPRetries))")
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [weak self] in
-                        self?.startMRPViaTunnel()
-                    }
+            DispatchQueue.main.async {
+                guard let self, generation == self.mrpConnectionGeneration else { return }
+                self.isMRPConnected = false
+                self.mrpConnectionError = error?.localizedDescription
+                guard self.connectionStatus == .connected else { return }
+
+                let nextRetry = self.mrpRetryCount + 1
+                if let delay = Self.mrpRetryDelay(forAttempt: nextRetry) {
+                    self.mrpRetryCount = nextRetry
+                    log.info(
+                        "MRP tunnel lost — retrying in \(delay)s "
+                            + "(\(self.mrpRetryCount)/\(Self.maxMRPRetries))"
+                    )
+                    self.scheduleMRPRetry(after: delay, generation: generation)
                 } else {
-                    log.info("MRP tunnel lost — max retries reached, disconnecting")
-                    self.mrpRetryCount = 0
-                    self.connectionStatus = .disconnected
-                    self.connectedDeviceName = nil
-                    self.connectedDevice = nil
+                    log.warning("MRP tunnel unavailable after retries; Companion remote remains connected")
                 }
             }
         }
         mrpManager.onReady = { [weak self] in
-            self?.mrpRetryCount = 0
+            DispatchQueue.main.async {
+                guard let self, generation == self.mrpConnectionGeneration else { return }
+                self.mrpRetryWorkItem?.cancel()
+                self.mrpRetryWorkItem = nil
+                self.mrpRetryID = nil
+                self.mrpRetryCount = 0
+                self.mrpConnectionError = nil
+                self.isMRPConnected = true
+            }
         }
         mrpManager.onKeyboardFocusChange = { [weak self] focused in
             DispatchQueue.main.async {
@@ -929,6 +953,33 @@ public final class AppleTVManager {
             }
         }
         mrpManager.connect(host: device.host, port: airplayPort, credentials: creds)
+    }
+
+    private func scheduleMRPRetry(after delay: TimeInterval, generation: UInt64) {
+        mrpRetryWorkItem?.cancel()
+        let retryID = UUID()
+        mrpRetryID = retryID
+        let workItem = DispatchWorkItem { [weak self] in
+            DispatchQueue.main.async {
+                guard let self,
+                      self.mrpRetryID == retryID,
+                      generation == self.mrpConnectionGeneration,
+                      self.connectionStatus == .connected else { return }
+                self.mrpRetryWorkItem = nil
+                self.mrpRetryID = nil
+                self.startMRPViaTunnel()
+            }
+        }
+        mrpRetryWorkItem = workItem
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + delay,
+            execute: workItem
+        )
+    }
+
+    static func mrpRetryDelay(forAttempt attempt: Int) -> TimeInterval? {
+        guard (1...maxMRPRetries).contains(attempt) else { return nil }
+        return pow(2.0, Double(attempt - 1))
     }
 
     public func fetchApps() {

@@ -48,28 +48,31 @@ public final class MRPManager {
         let tunnel = AirPlayMRPTunnel()
         self.tunnel = tunnel
 
-        tunnel.onDisconnect = { [weak self] error in
+        tunnel.onDisconnect = { [weak self, weak tunnel] error in
             if let error {
                 log.error("MRP disconnected: \(error.localizedDescription)")
             } else {
                 log.info("MRP disconnected")
             }
             DispatchQueue.main.async {
-                self?.tunnel = nil
-                self?.nowPlaying = nil
-                self?.supportedCommands = []
-                self?.preferredSkipIntervals = [:]
-                self?.onDisconnect?(error)
+                guard let self, let tunnel, self.tunnel === tunnel else { return }
+                self.tunnel = nil
+                self.nowPlaying = nil
+                self.supportedCommands = []
+                self.preferredSkipIntervals = [:]
+                self.onDisconnect?(error)
             }
         }
 
-        tunnel.onMessage = { [weak self] message in
-            self?.handleMessage(message)
+        tunnel.onMessage = { [weak self, weak tunnel] message in
+            guard let self, let tunnel, self.tunnel === tunnel else { return }
+            self.handleMessage(message)
         }
 
-        tunnel.onReady = { [weak self] in
+        tunnel.onReady = { [weak self, weak tunnel] in
+            guard let self, let tunnel, self.tunnel === tunnel else { return }
             log.info("MRP tunnel ready")
-            self?.startMRPSession()
+            self.startMRPSession()
         }
 
         tunnel.connect(host: host, port: port, credentials: credentials)
