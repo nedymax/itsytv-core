@@ -18,6 +18,7 @@ final class DataStreamChannel: HAPChannel {
 
     private var sendSeqNo: UInt64
     private var messageBuffer = Data()
+    private let sendQueue = DispatchQueue(label: "com.itsytv.core.data-stream-send")
 
     private static let syncType: Data = {
         var d = Data("sync".utf8)
@@ -48,6 +49,12 @@ final class DataStreamChannel: HAPChannel {
     // MARK: - Send MRP protobuf
 
     func sendProtobuf(_ message: MRP_ProtocolMessage) {
+        sendQueue.async { [weak self] in
+            self?.sendProtobufOnQueue(message)
+        }
+    }
+
+    private func sendProtobufOnQueue(_ message: MRP_ProtocolMessage) {
         do {
             let serialized = try message.serializedData()
             let varintPrefixed = varintEncode(serialized.count) + serialized
