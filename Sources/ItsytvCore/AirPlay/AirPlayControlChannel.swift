@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Network
 import os.log
 
@@ -32,6 +33,22 @@ final class AirPlayControlChannel {
     private var cSeq = 0
     private var feedbackTimer: DispatchSourceTimer?
     private let sessionID = UUID().uuidString.uppercased()
+    private let rtspSessionID = UInt32.random(in: 1...UInt32.max)
+    private let dacpID = String(format: "%016llX", UInt64.random(in: 1...UInt64.max))
+    private let activeRemote = UInt32.random(in: 1...UInt32.max)
+    private var host = ""
+    private let ioQueue = DispatchQueue(label: "com.itsytv.core.airplay-control", qos: .userInitiated)
+    private var didConnect = false
+
+    private struct PendingRequest {
+        let id = UUID()
+        let data: Data
+        let completion: (Result<Data, Swift.Error>) -> Void
+    }
+
+    private var requestQueue: [PendingRequest] = []
+    private var activeRequest: PendingRequest?
+    private var requestTimeout: DispatchWorkItem?
 
     var onDisconnect: ((Swift.Error?) -> Void)?
 
@@ -39,35 +56,54 @@ final class AirPlayControlChannel {
 
     func connect(host: String, port: UInt16, completion: @escaping (Result<Void, Swift.Error>) -> Void) {
         log.info("AirPlay connecting to \(host):\(port)")
+        self.host = host
         let nwHost = NWEndpoint.Host(host)
         let nwPort = NWEndpoint.Port(integerLiteral: port)
         let conn = NWConnection(host: nwHost, port: nwPort, using: .tcp)
         self.connection = conn
 
         conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
             switch state {
             case .ready:
+                guard !self.didConnect else { return }
+                self.didConnect = true
                 log.info("AirPlay control channel connected")
                 completion(.success(()))
             case .failed(let error):
                 log.error("AirPlay control channel failed: \(error.localizedDescription)")
-                completion(.failure(Error.connectionFailed(error.localizedDescription)))
+                let wrappedError = Error.connectionFailed(error.localizedDescription)
+                if self.didConnect {
+                    self.onDisconnect?(wrappedError)
+                } else {
+                    completion(.failure(wrappedError))
+                }
             case .cancelled:
-                self?.onDisconnect?(nil)
+                if self.didConnect {
+                    self.onDisconnect?(nil)
+                }
             default:
                 break
             }
         }
 
-        conn.start(queue: .global(qos: .userInitiated))
+        conn.start(queue: ioQueue)
     }
 
     func disconnect() {
-        stopFeedback()
-        connection?.cancel()
-        connection = nil
-        hapSession = nil
-        receiveBuffer = Data()
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.stopFeedback()
+            self.requestTimeout?.cancel()
+            self.requestTimeout = nil
+            self.activeRequest = nil
+            self.requestQueue.removeAll()
+            self.didConnect = false
+            self.connection?.cancel()
+            self.connection = nil
+            self.hapSession = nil
+            self.receiveBuffer = Data()
+        }
     }
 
     // MARK: - Pair-verify
@@ -117,26 +153,13 @@ final class AirPlayControlChannel {
 
     // MARK: - RTSP commands
 
-    func setupEventChannel(completion: @escaping (Result<UInt16, Swift.Error>) -> Void) {
-        let body = try! PropertyListSerialization.data(
-            fromPropertyList: [
-                "isRemoteControlOnly": true,
-                "qualifier": ["txtAirPlay"],
-                "timingProtocol": "None",
-                "name": "itsytv",
-                "deviceID": "FF:FF:FF:FF:FF:FF",
-                "model": "iPhone14,3",
-                "sourceVersion": "320.20",
-                "sessionUUID": sessionID,
-                "osName": "iPhone OS",
-                "osVersion": "15.0",
-                "osBuildVersion": "19A346",
-            ] as [String: Any],
-            format: .binary,
-            options: 0
-        )
+    func setupEventChannel(
+        clientID: String,
+        completion: @escaping (Result<UInt16, Swift.Error>) -> Void
+    ) {
+        let body = Self.makeEventSetupBody(clientID: clientID, sessionID: sessionID)
 
-        sendRTSPRequest(method: "SETUP", path: "rtsp://localhost/\(sessionID)", body: body, extraHeaders: [
+        sendRTSPRequest(method: "SETUP", path: rtspSessionURI, body: body, extraHeaders: [
             "Content-Type": "application/x-apple-binary-plist",
         ]) { result in
             switch result {
@@ -171,7 +194,7 @@ final class AirPlayControlChannel {
             options: 0
         )
 
-        sendRTSPRequest(method: "SETUP", path: "rtsp://localhost/\(sessionID)", body: body, extraHeaders: [
+        sendRTSPRequest(method: "SETUP", path: rtspSessionURI, body: body, extraHeaders: [
             "Content-Type": "application/x-apple-binary-plist",
         ]) { result in
             switch result {
@@ -192,7 +215,7 @@ final class AirPlayControlChannel {
     }
 
     func sendRecord(completion: @escaping (Result<Void, Swift.Error>) -> Void) {
-        sendRTSPRequest(method: "RECORD", path: "rtsp://localhost/\(sessionID)", body: nil, extraHeaders: [:]) { result in
+        sendRTSPRequest(method: "RECORD", path: rtspSessionURI, body: nil, extraHeaders: [:]) { result in
             switch result {
             case .failure(let error):
                 completion(.failure(error))
@@ -207,14 +230,16 @@ final class AirPlayControlChannel {
 
     func startFeedback() {
         stopFeedback()
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        let timer = DispatchSource.makeTimerSource(queue: ioQueue)
         timer.schedule(deadline: .now() + 2, repeating: 2)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            self.sendHTTPRequest(method: "POST", path: "/feedback", body: nil, headers: [
-                "User-Agent": "AirPlay/320.20",
-                "X-Apple-Session-ID": self.sessionID,
-            ]) { _ in }
+            self.sendRTSPRequest(method: "POST", path: "/feedback", body: nil, extraHeaders: [:]) {
+                [weak self] result in
+                if case .failure(let error) = result {
+                    self?.onDisconnect?(error)
+                }
+            }
         }
         timer.resume()
         feedbackTimer = timer
@@ -230,7 +255,7 @@ final class AirPlayControlChannel {
 
     private func pairVerifyHeaders() -> [String: String] {
         [
-            "User-Agent": "AirPlay/320.20",
+            "User-Agent": "AirPlay/550.10",
             "Content-Type": "application/octet-stream",
             "X-Apple-HKP": "3",
         ]
@@ -243,23 +268,14 @@ final class AirPlayControlChannel {
         headers: [String: String],
         completion: @escaping (Result<Data, Swift.Error>) -> Void
     ) {
-        var request = "\(method) \(path) HTTP/1.1\r\n"
-        for (key, value) in headers {
-            request += "\(key): \(value)\r\n"
-        }
-        if let body {
-            request += "Content-Length: \(body.count)\r\n"
-        }
-        request += "\r\n"
-
-        var data = Data(request.utf8)
-        if let body {
-            data.append(body)
-        }
-
-        sendRaw(data) { [weak self] in
-            self?.receiveHTTPResponse(completion: completion)
-        }
+        let data = Self.makeRequest(
+            method: method,
+            path: path,
+            protocolVersion: "HTTP/1.1",
+            headers: headers,
+            body: body
+        )
+        enqueueRequest(data, completion: completion)
     }
 
     private func sendRTSPRequest(
@@ -269,35 +285,83 @@ final class AirPlayControlChannel {
         extraHeaders: [String: String],
         completion: @escaping (Result<Data, Swift.Error>) -> Void
     ) {
-        cSeq += 1
-        var request = "\(method) \(path) RTSP/1.0\r\n"
-        request += "CSeq: \(cSeq)\r\n"
-        request += "User-Agent: AirPlay/320.20\r\n"
-        request += "X-Apple-Session-ID: \(sessionID)\r\n"
-        request += "DACP-ID: \(sessionID)\r\n"
-        request += "Active-Remote: 0\r\n"
-        for (key, value) in extraHeaders {
-            request += "\(key): \(value)\r\n"
-        }
-        if let body {
-            request += "Content-Length: \(body.count)\r\n"
-        }
-        request += "\r\n"
-
-        var data = Data(request.utf8)
-        if let body {
-            data.append(body)
-        }
-
-        sendRaw(data) { [weak self] in
-            self?.receiveHTTPResponse(completion: completion)
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.cSeq += 1
+            let data = Self.makeRTSPRequest(
+                method: method,
+                path: path,
+                cSeq: self.cSeq,
+                sessionID: self.sessionID,
+                dacpID: self.dacpID,
+                activeRemote: self.activeRemote,
+                extraHeaders: extraHeaders,
+                body: body
+            )
+            self.enqueueRequestOnQueue(data, completion: completion)
         }
     }
 
     // MARK: - Raw I/O (with optional HAP encryption)
 
-    private func sendRaw(_ data: Data, completion: @escaping () -> Void) {
-        guard let connection else { return }
+    private func enqueueRequest(
+        _ data: Data,
+        completion: @escaping (Result<Data, Swift.Error>) -> Void
+    ) {
+        ioQueue.async { [weak self] in
+            self?.enqueueRequestOnQueue(data, completion: completion)
+        }
+    }
+
+    private func enqueueRequestOnQueue(
+        _ data: Data,
+        completion: @escaping (Result<Data, Swift.Error>) -> Void
+    ) {
+        requestQueue.append(PendingRequest(data: data, completion: completion))
+        processNextRequest()
+    }
+
+    private func processNextRequest() {
+        guard activeRequest == nil, !requestQueue.isEmpty else { return }
+        let request = requestQueue.removeFirst()
+        activeRequest = request
+
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.finishRequest(id: request.id, result: .failure(Error.timeout))
+        }
+        requestTimeout = timeout
+        ioQueue.asyncAfter(deadline: .now() + 5, execute: timeout)
+
+        sendRaw(request.data) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.finishRequest(id: request.id, result: .failure(error))
+            case .success:
+                self.receiveHTTPResponse { [weak self] result in
+                    self?.finishRequest(id: request.id, result: result)
+                }
+            }
+        }
+    }
+
+    private func finishRequest(id: UUID, result: Result<Data, Swift.Error>) {
+        guard let request = activeRequest, request.id == id else { return }
+        requestTimeout?.cancel()
+        requestTimeout = nil
+        activeRequest = nil
+        request.completion(result)
+        processNextRequest()
+    }
+
+    private func sendRaw(
+        _ data: Data,
+        completion: @escaping (Result<Void, Swift.Error>) -> Void
+    ) {
+        guard let connection else {
+            completion(.failure(Error.connectionFailed("No connection")))
+            return
+        }
 
         let wireData: Data
         if let hapSession {
@@ -305,6 +369,7 @@ final class AirPlayControlChannel {
                 wireData = try hapSession.encrypt(data)
             } catch {
                 log.error("AirPlay encrypt failed: \(error.localizedDescription)")
+                completion(.failure(error))
                 return
             }
         } else {
@@ -314,8 +379,10 @@ final class AirPlayControlChannel {
         connection.send(content: wireData, completion: .contentProcessed { error in
             if let error {
                 log.error("AirPlay send failed: \(error.localizedDescription)")
+                completion(.failure(error))
+            } else {
+                completion(.success(()))
             }
-            completion()
         })
     }
 
@@ -328,7 +395,7 @@ final class AirPlayControlChannel {
             case .success(let data):
                 self.receiveBuffer.append(data)
                 if let response = self.parseHTTPResponse() {
-                    completion(.success(response))
+                    completion(response)
                 } else {
                     // Need more data
                     self.receiveHTTPResponse(completion: completion)
@@ -351,6 +418,9 @@ final class AirPlayControlChannel {
             guard let content else {
                 if isComplete {
                     self?.onDisconnect?(nil)
+                    completion(.failure(Error.connectionFailed("Connection closed by receiver")))
+                } else {
+                    completion(.failure(Error.invalidResponse))
                 }
                 return
             }
@@ -371,17 +441,21 @@ final class AirPlayControlChannel {
 
     // MARK: - HTTP response parsing
 
-    private func parseHTTPResponse() -> Data? {
+    private func parseHTTPResponse() -> Result<Data, Swift.Error>? {
         guard let headerEnd = findHeaderEnd(in: receiveBuffer) else { return nil }
 
         let headerData = Data(receiveBuffer[..<headerEnd])
-        guard let headerStr = String(data: headerData, encoding: .utf8) else { return nil }
+        guard let headerStr = String(data: headerData, encoding: .utf8) else {
+            receiveBuffer = Data()
+            return .failure(Error.invalidResponse)
+        }
 
         let bodyStart = headerEnd + 4 // skip \r\n\r\n
 
         // Parse Content-Length
         var contentLength = 0
-        for line in headerStr.components(separatedBy: "\r\n") {
+        let lines = headerStr.components(separatedBy: "\r\n")
+        for line in lines {
             if line.lowercased().hasPrefix("content-length:") {
                 let value = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
                 contentLength = Int(value) ?? 0
@@ -394,7 +468,110 @@ final class AirPlayControlChannel {
         let body = Data(receiveBuffer[bodyStart..<totalNeeded])
         receiveBuffer = Data(receiveBuffer[totalNeeded...])
 
-        return body
+        guard let statusLine = lines.first else { return .failure(Error.invalidResponse) }
+        let statusParts = statusLine.split(separator: " ", maxSplits: 2)
+        guard statusParts.count >= 2, let statusCode = Int(statusParts[1]) else {
+            return .failure(Error.invalidResponse)
+        }
+        guard (200..<300).contains(statusCode) else {
+            let reason = statusParts.count > 2 ? String(statusParts[2]) : "Unknown error"
+            log.error("AirPlay response rejected: \(statusCode) \(reason)")
+            return .failure(Error.httpError(statusCode, reason))
+        }
+        return .success(body)
+    }
+
+    // MARK: - Request construction
+
+    static func makeEventSetupBody(clientID: String, sessionID: String) -> Data {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        let osVersion = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+        let deviceID = stableDeviceID(for: clientID)
+
+        #if os(macOS)
+        let osName = "macOS"
+        let model = "Mac"
+        #else
+        let osName = "iPhone OS"
+        let model = "iPhone"
+        #endif
+
+        let payload: [String: Any] = [
+            "isRemoteControlOnly": true,
+            "osName": osName,
+            "sourceVersion": "550.10",
+            "timingProtocol": "None",
+            "model": model,
+            "deviceID": deviceID,
+            "osVersion": osVersion,
+            "osBuildVersion": osVersion,
+            "macAddress": deviceID,
+            "sessionUUID": sessionID,
+            "name": "itsytv",
+        ]
+        return try! PropertyListSerialization.data(
+            fromPropertyList: payload,
+            format: .binary,
+            options: 0
+        )
+    }
+
+    static func makeRequest(
+        method: String,
+        path: String,
+        protocolVersion: String,
+        headers: [String: String],
+        body: Data?
+    ) -> Data {
+        var request = "\(method) \(path) \(protocolVersion)\r\n"
+        for key in headers.keys.sorted() {
+            request += "\(key): \(headers[key]!)\r\n"
+        }
+        if let body {
+            request += "Content-Length: \(body.count)\r\n"
+        }
+        request += "\r\n"
+
+        var data = Data(request.utf8)
+        if let body {
+            data.append(body)
+        }
+        return data
+    }
+
+    static func makeRTSPRequest(
+        method: String,
+        path: String,
+        cSeq: Int,
+        sessionID: String,
+        dacpID: String,
+        activeRemote: UInt32,
+        extraHeaders: [String: String],
+        body: Data?
+    ) -> Data {
+        var headers = extraHeaders
+        headers["CSeq"] = String(cSeq)
+        headers["User-Agent"] = "AirPlay/550.10"
+        headers["X-Apple-Session-ID"] = sessionID
+        headers["DACP-ID"] = dacpID
+        headers["Active-Remote"] = String(activeRemote)
+        return makeRequest(
+            method: method,
+            path: path,
+            protocolVersion: "RTSP/1.0",
+            headers: headers,
+            body: body
+        )
+    }
+
+    private static func stableDeviceID(for clientID: String) -> String {
+        var bytes = Array(SHA256.hash(data: Data(clientID.utf8)).prefix(6))
+        bytes[0] = (bytes[0] | 0x02) & 0xFE
+        return bytes.map { String(format: "%02X", $0) }.joined(separator: ":")
+    }
+
+    private var rtspSessionURI: String {
+        "rtsp://\(host)/\(rtspSessionID)"
     }
 
     private func findHeaderEnd(in data: Data) -> Int? {

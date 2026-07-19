@@ -41,7 +41,7 @@ final class AirPlayMRPTunnel {
             switch result {
             case .failure(let error):
                 log.error("AirPlay connect failed: \(error.localizedDescription)")
-                self?.onDisconnect?(error)
+                self?.handleDisconnect(error)
             case .success:
                 self?.startPairVerify(credentials: credentials)
             }
@@ -99,7 +99,7 @@ final class AirPlayMRPTunnel {
             switch result {
             case .failure(let error):
                 log.error("AirPlay pair-verify failed: \(error.localizedDescription)")
-                self?.onDisconnect?(error)
+                self?.handleDisconnect(error)
             case .success(let verify):
                 self?.enableControlEncryption(verify: verify, credentials: credentials)
             }
@@ -110,22 +110,22 @@ final class AirPlayMRPTunnel {
         guard let controlChannel else { return }
 
         guard controlChannel.enableEncryption(verify: verify) else {
-            onDisconnect?(AirPlayControlChannel.Error.pairVerifyFailed("Failed to derive control keys"))
+            handleDisconnect(AirPlayControlChannel.Error.pairVerifyFailed("Failed to derive control keys"))
             return
         }
 
         log.info("AirPlay control encryption enabled, setting up event channel")
-        setupEventChannel(verify: verify)
+        setupEventChannel(verify: verify, credentials: credentials)
     }
 
-    private func setupEventChannel(verify: AirPlayPairVerify) {
+    private func setupEventChannel(verify: AirPlayPairVerify, credentials: HAPCredentials) {
         guard let controlChannel else { return }
 
-        controlChannel.setupEventChannel { [weak self] result in
+        controlChannel.setupEventChannel(clientID: credentials.clientID) { [weak self] result in
             switch result {
             case .failure(let error):
                 log.error("AirPlay event channel setup failed: \(error.localizedDescription)")
-                self?.onDisconnect?(error)
+                self?.handleDisconnect(error)
             case .success(let eventPort):
                 self?.connectEventChannel(port: eventPort, verify: verify)
             }
@@ -140,7 +140,7 @@ final class AirPlayMRPTunnel {
             outputInfo: "Events-Read-Encryption-Key",  // reversed: Read becomes our Output
             inputInfo: "Events-Write-Encryption-Key"    // reversed: Write becomes our Input
         ) else {
-            onDisconnect?(AirPlayControlChannel.Error.pairVerifyFailed("Failed to derive event keys"))
+            handleDisconnect(AirPlayControlChannel.Error.pairVerifyFailed("Failed to derive event keys"))
             return
         }
 
@@ -162,7 +162,7 @@ final class AirPlayMRPTunnel {
             switch result {
             case .failure(let error):
                 log.error("AirPlay event channel connect failed: \(error.localizedDescription)")
-                self?.onDisconnect?(error)
+                self?.handleDisconnect(error)
             case .success:
                 log.info("AirPlay event channel connected")
                 self?.sendRecordThenSetupData(verify: verify)
@@ -177,7 +177,7 @@ final class AirPlayMRPTunnel {
             switch result {
             case .failure(let error):
                 log.error("AirPlay RECORD failed: \(error.localizedDescription)")
-                self?.onDisconnect?(error)
+                self?.handleDisconnect(error)
             case .success:
                 log.info("AirPlay RECORD sent, setting up data channel")
                 self?.setupDataChannel(verify: verify)
@@ -194,7 +194,7 @@ final class AirPlayMRPTunnel {
             switch result {
             case .failure(let error):
                 log.error("AirPlay data channel setup failed: \(error.localizedDescription)")
-                self?.onDisconnect?(error)
+                self?.handleDisconnect(error)
             case .success(let dataPort):
                 self?.connectDataChannel(port: dataPort, seed: seed, verify: verify)
             }
@@ -209,7 +209,7 @@ final class AirPlayMRPTunnel {
             outputInfo: "DataStream-Output-Encryption-Key",
             inputInfo: "DataStream-Input-Encryption-Key"
         ) else {
-            onDisconnect?(AirPlayControlChannel.Error.pairVerifyFailed("Failed to derive data stream keys"))
+            handleDisconnect(AirPlayControlChannel.Error.pairVerifyFailed("Failed to derive data stream keys"))
             return
         }
 
@@ -229,7 +229,7 @@ final class AirPlayMRPTunnel {
             switch result {
             case .failure(let error):
                 log.error("AirPlay data channel connect failed: \(error.localizedDescription)")
-                self?.onDisconnect?(error)
+                self?.handleDisconnect(error)
             case .success:
                 log.info("AirPlay tunnel fully established")
                 self?.controlChannel?.startFeedback()
