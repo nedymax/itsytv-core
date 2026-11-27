@@ -120,4 +120,14 @@ final class CompanionConnectionReceiveTests: XCTestCase {
         XCTAssertEqual(frames.first?.type, .noOp)
         XCTAssertEqual(disconnects, 0)
     }
+
+    func testOversizedFrameAfterValidFrameClosesImmediately() {
+        let valid = CompanionFrame(type: .noOp, payload: Data()).serialize()
+        let oversized = Data([CompanionFrameType.noOp.rawValue, 0x10, 0x00, 0x01])
+
+        conn.receive(valid + oversized)
+
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertEqual(disconnects, 1)
+    }
 }

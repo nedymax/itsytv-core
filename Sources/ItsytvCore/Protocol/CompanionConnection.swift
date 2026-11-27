@@ -271,15 +271,15 @@ final class CompanionConnection {
     }
 
     private func processBuffer() {
-        if buffer.count >= CompanionFrame.headerLength {
+        while buffer.count >= CompanionFrame.headerLength {
             let payloadLength = Int(buffer[1]) << 16 | Int(buffer[2]) << 8 | Int(buffer[3])
             guard CompanionFrame.isValidPayloadLength(payloadLength) else {
                 log.error("Companion frame exceeds maximum payload size: \(payloadLength)")
                 close(notifying: CompanionConnectionError.frameTooLarge)
                 return
             }
-        }
-        while let (frame, consumed) = CompanionFrame.parse(from: buffer) {
+
+            guard let (frame, consumed) = CompanionFrame.parse(from: buffer) else { return }
             buffer = Data(buffer.dropFirst(consumed))
 
             var processed = frame
