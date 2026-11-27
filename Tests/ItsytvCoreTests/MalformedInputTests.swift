@@ -144,6 +144,13 @@ final class MalformedInputTests: XCTestCase {
         }
     }
 
+    func testDataStreamRejectsOversizedFrames() {
+        XCTAssertTrue(DataStreamChannel.isValidFrameSize(32))
+        XCTAssertTrue(DataStreamChannel.isValidFrameSize(UInt32(DataStreamChannel.maxFrameSize)))
+        XCTAssertFalse(DataStreamChannel.isValidFrameSize(UInt32(DataStreamChannel.maxFrameSize + 1)))
+        XCTAssertFalse(DataStreamChannel.isValidFrameSize(31))
+    }
+
     // MARK: - Text input
 
     func testNegativeUIDIsRejected() {

@@ -5,6 +5,9 @@ public enum ConnectionStatus: Equatable {
     case connecting
     case pairing
     case connected
+    /// Local Network permission is denied. The connection remains pending until
+    /// the user grants access in System Settings.
+    case localNetworkDenied
     case error(String)
 }
 

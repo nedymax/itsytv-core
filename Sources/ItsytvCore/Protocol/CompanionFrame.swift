@@ -27,6 +27,14 @@ struct CompanionFrame {
     let payload: Data
 
     static let headerLength = 4
+    /// Companion messages are small OPACK/TLV records. Keep a peer from
+    /// making the receive path retain an arbitrary amount of memory by
+    /// advertising and enforcing a bounded payload size.
+    static let maxPayloadLength = 1024 * 1024
+
+    static func isValidPayloadLength(_ length: Int) -> Bool {
+        (0...maxPayloadLength).contains(length)
+    }
 
     /// Serialize this frame into wire bytes (unencrypted).
     func serialize() -> Data {
@@ -47,6 +55,7 @@ struct CompanionFrame {
 
         let rawType = buffer[0]
         let payloadLength = Int(buffer[1]) << 16 | Int(buffer[2]) << 8 | Int(buffer[3])
+        guard isValidPayloadLength(payloadLength) else { return nil }
         let totalLength = headerLength + payloadLength
 
         guard buffer.count >= totalLength else { return nil }

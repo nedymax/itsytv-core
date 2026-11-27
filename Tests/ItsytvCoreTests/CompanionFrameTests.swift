@@ -86,4 +86,16 @@ final class CompanionFrameTests: XCTestCase {
         XCTAssertEqual(result!.frame.payload, Data())
         XCTAssertEqual(result!.consumed, 4)
     }
+
+    func testOversizedPayloadIsRejectedBeforeBuffering() {
+        XCTAssertFalse(CompanionFrame.isValidPayloadLength(CompanionFrame.maxPayloadLength + 1))
+        let length = CompanionFrame.maxPayloadLength + 1
+        let header = Data([
+            0x01,
+            UInt8((length >> 16) & 0xFF),
+            UInt8((length >> 8) & 0xFF),
+            UInt8(length & 0xFF),
+        ])
+        XCTAssertNil(CompanionFrame.parse(from: header))
+    }
 }

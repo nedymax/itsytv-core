@@ -21,7 +21,9 @@ public final class MRPManager {
     public var onDisconnect: ((Error?) -> Void)?
     public var onReady: (() -> Void)?
     public var onKeyboardFocusChange: ((Bool) -> Void)?
-    public var isConnected: Bool { tunnel != nil }
+    /// True only after the AirPlay data channel is established. A tunnel
+    /// object exists during pair-verify and setup, but cannot carry MRP yet.
+    public var isConnected: Bool { tunnel?.isReady == true }
 
     private var tunnel: AirPlayMRPTunnel?
     private var credentials: HAPCredentials?
@@ -32,6 +34,7 @@ public final class MRPManager {
 
     /// Playback queue content items and current location (from setStateMessage)
     private var contentItems: [MRP_ContentItem] = []
+    private static let maxContentItems = 512
     private var queueLocation: UInt32 = 0
     private var artworkRequestPending = false
     private var currentContentIdentifier: String?
@@ -133,7 +136,7 @@ public final class MRPManager {
     /// part of the media command set. The binary format matches what pyatv
     /// sends via `SEND_HID_EVENT_MESSAGE`.
     public func sendHidEvent(usagePage: UInt16, usage: UInt16, down: Bool) {
-        guard tunnel != nil else {
+        guard isConnected else {
             log.error("sendHidEvent: no MRP tunnel")
             return
         }
@@ -202,14 +205,14 @@ public final class MRPManager {
         message.type = .setVolumeMessage
         message.MRP_setVolumeMessage = vol
 
-        let connected = self.tunnel != nil
+        let connected = self.isConnected
         log.info("MRP setVolume: \(level), tunnel: \(connected), hasExt: \(message.hasMRP_setVolumeMessage)")
         tunnel?.send(message)
     }
 
     /// Re-request the playback queue to get fresh elapsed time (e.g. after returning from background).
     public func refreshNowPlaying() {
-        guard tunnel != nil else { return }
+        guard isConnected else { return }
         sendPlaybackQueueRequest()
     }
 
@@ -443,6 +446,9 @@ public final class MRPManager {
                 contentItems[idx] = item
             } else {
                 contentItems.append(item)
+                if contentItems.count > Self.maxContentItems {
+                    contentItems.removeFirst(contentItems.count - Self.maxContentItems)
+                }
             }
         }
 

@@ -16,6 +16,7 @@ final class CompanionConnection {
     private var crypto: CompanionCrypto?
     private var nextXID: Int64
     private var pendingResponses: [Int64: (OPACK.Value) -> Void] = [:]
+    private var pendingResponseTimeouts: [Int64: DispatchWorkItem] = [:]
     private var keepAliveTimer: DispatchSourceTimer?
     /// Set once `onDisconnect` has fired or `disconnect()` was called, so the
     /// owner hears about a given link going away at most once.
@@ -24,25 +25,45 @@ final class CompanionConnection {
     /// dropped; a run of them means the session keys no longer line up.
     private var decryptFailures = 0
     private static let maxDecryptFailures = 3
+    private static let responseTimeout: TimeInterval = 10
     var touchBaseTimestamp: TimeInterval = 0
 
     var onFrame: ((CompanionFrame) -> Void)?
     var onConnect: (() -> Void)?
     var onDisconnect: ((Swift.Error?) -> Void)?
+    var onLocalNetworkDenied: (() -> Void)?
 
     init() {
         nextXID = Int64.random(in: 1...10000)
     }
 
+    static func isLocalNetworkDenied(
+        _ error: NWError,
+        unsatisfiedReason: NWPath.UnsatisfiedReason?
+    ) -> Bool {
+        if case .localNetworkDenied? = unsatisfiedReason { return true }
+        if case .dns(let code) = error, code == DNSServiceErrorType(kDNSServiceErr_PolicyDenied) {
+            return true
+        }
+        return false
+    }
+
     func connect(to endpoint: NWEndpoint) {
         let connection = NWConnection(to: endpoint, using: .tcp)
 
-        connection.stateUpdateHandler = { [weak self] state in
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
             switch state {
             case .ready:
                 log.info("Connection ready")
                 self?.onConnect?()
                 self?.startReceiving()
+            case .waiting(let error):
+                guard Self.isLocalNetworkDenied(
+                    error,
+                    unsatisfiedReason: connection?.currentPath?.unsatisfiedReason
+                ) else { return }
+                log.warning("Local network access denied – waiting for the user to allow it")
+                self?.onLocalNetworkDenied?()
             case .failed(let error):
                 self?.close(notifying: error)
             case .cancelled:
@@ -95,6 +116,8 @@ final class CompanionConnection {
         crypto = nil
         buffer = Data()
         pendingResponses.removeAll()
+        pendingResponseTimeouts.values.forEach { $0.cancel() }
+        pendingResponseTimeouts.removeAll()
     }
 
     func enableEncryption(_ crypto: CompanionCrypto) {
@@ -169,6 +192,14 @@ final class CompanionConnection {
 
         if let responseHandler {
             pendingResponses[xid] = responseHandler
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, let handler = self.pendingResponses.removeValue(forKey: xid) else { return }
+                self.pendingResponseTimeouts.removeValue(forKey: xid)
+                log.warning("Companion response timed out for xid=\(xid)")
+                handler(.null)
+            }
+            pendingResponseTimeouts[xid] = timeout
+            CoreQueue.io.asyncAfter(deadline: .now() + Self.responseTimeout, execute: timeout)
         }
 
         var pairs: [(String, OPACK.Value)] = [
@@ -193,6 +224,7 @@ final class CompanionConnection {
             log.debug("No pending handler for xid=\(xid) (pending: \(self.pendingResponses.keys.sorted()))")
             return false
         }
+        pendingResponseTimeouts.removeValue(forKey: xid)?.cancel()
         log.debug("Dispatching response for xid=\(xid)")
         handler(message)
         return true
@@ -239,6 +271,14 @@ final class CompanionConnection {
     }
 
     private func processBuffer() {
+        if buffer.count >= CompanionFrame.headerLength {
+            let payloadLength = Int(buffer[1]) << 16 | Int(buffer[2]) << 8 | Int(buffer[3])
+            guard CompanionFrame.isValidPayloadLength(payloadLength) else {
+                log.error("Companion frame exceeds maximum payload size: \(payloadLength)")
+                close(notifying: CompanionConnectionError.frameTooLarge)
+                return
+            }
+        }
         while let (frame, consumed) = CompanionFrame.parse(from: buffer) {
             buffer = Data(buffer.dropFirst(consumed))
 
@@ -268,5 +308,13 @@ final class CompanionConnection {
             // The frame handler may have torn the link down.
             guard !isClosed else { return }
         }
+    }
+}
+
+private enum CompanionConnectionError: Swift.Error, LocalizedError {
+    case frameTooLarge
+
+    var errorDescription: String? {
+        "Companion frame is too large"
     }
 }

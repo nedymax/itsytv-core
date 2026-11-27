@@ -219,7 +219,11 @@ public final class AppleTVManager {
         LastConnectedDeviceStorage.load()?.id
     }
 
-    private func connect(to device: AppleTVDevice, preservingPendingCommands: Bool) {
+    private func connect(
+        to device: AppleTVDevice,
+        preservingPendingCommands: Bool,
+        credentials: HAPCredentials? = nil
+    ) {
         disconnect(clearPendingCommands: !preservingPendingCommands)
         connectionStatus = .connecting
         self.connectedDevice = device
@@ -228,7 +232,7 @@ public final class AppleTVManager {
         scheduleConnectTimeout()
 
         // Check for stored credentials (keyed by Bonjour service name)
-        if let credentials = KeychainStorage.load(for: device.id) {
+        if let credentials = credentials ?? KeychainStorage.load(for: device.id) {
             // Already paired — do pair-verify when connection is ready
             self.currentCredentials = credentials
             openCompanionLink(to: device) { [weak self] in
@@ -270,11 +274,15 @@ public final class AppleTVManager {
             guard let self, let conn, self.connection === conn else { return }
             onConnect()
         }
+        conn.onLocalNetworkDenied = { [weak self, weak conn] in
+            guard let self, let conn, self.connection === conn else { return }
+            self.connectionStatus = .localNetworkDenied
+        }
         conn.connectToService(name: device.name)
     }
 
     private func startPairSetup(with device: AppleTVDevice) {
-        connectionStatus = .pairing
+        connectionStatus = .connecting
         openCompanionLink(to: device) { [weak self] in
             guard let self, let conn = self.connection else { return }
             let setup = PairSetup(connection: conn)
@@ -775,11 +783,18 @@ public final class AppleTVManager {
                     }
                 }
 
-                self.currentCredentials = credentials
-                self.pairSetup = nil
-                self.partialCredentials = nil
-                self.pendingM2 = nil
-                startPairVerify(candidates: [credentials])
+                guard let device = connectedDevice else { return }
+                let session = sessionID
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.sessionID == session,
+                          self.connectedDevice?.id == device.id
+                    else { return }
+                    // tvOS 27 ignores pair-verify on the pair-setup socket.
+                    // Reconnect with the new credentials, but do not resurrect
+                    // a connection after the user has disconnected.
+                    self.connect(to: device, preservingPendingCommands: true, credentials: credentials)
+                }
             } catch {
                 log.error("Pair-setup M6 failed: \(error.localizedDescription)")
                 fail(with: error.localizedDescription)
@@ -1071,7 +1086,7 @@ public final class AppleTVManager {
         if connection != nil || isReconnecting {
             return true
         }
-        if connectionStatus == .connecting || connectionStatus == .pairing {
+        if connectionStatus == .connecting || connectionStatus == .pairing || connectionStatus == .localNetworkDenied {
             return true
         }
 

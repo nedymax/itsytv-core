@@ -25,6 +25,7 @@ final class AirPlayMRPTunnel {
     private var host: String = ""
     private var heartbeatTimer: DispatchSourceTimer?
     private var disconnected = false
+    private(set) var isReady = false
 
     // MARK: - Connect
 
@@ -32,6 +33,7 @@ final class AirPlayMRPTunnel {
         log.info("AirPlayMRPTunnel starting: \(host):\(port)")
         self.host = host
         self.disconnected = false
+        self.isReady = false
 
         let control = AirPlayControlChannel()
         self.controlChannel = control
@@ -59,6 +61,7 @@ final class AirPlayMRPTunnel {
     /// Tear the tunnel down on our side. Does not call `onDisconnect`.
     func disconnect() {
         disconnected = true
+        isReady = false
         stopHeartbeat()
         dataChannel?.onDisconnect = nil
         dataChannel?.disconnect()
@@ -74,6 +77,7 @@ final class AirPlayMRPTunnel {
     // MARK: - Send
 
     func send(_ message: MRP_ProtocolMessage) {
+        guard isReady else { return }
         dataChannel?.sendProtobuf(message)
     }
 
@@ -261,6 +265,7 @@ final class AirPlayMRPTunnel {
                     self?.handleDisconnect(error)
                 case .success:
                     log.info("AirPlay tunnel fully established")
+                    self?.isReady = true
                     self?.controlChannel?.startFeedback()
                     self?.onReady?()
                 }
@@ -369,6 +374,7 @@ final class AirPlayMRPTunnel {
     /// left half-open.
     private func handleDisconnect(_ error: Swift.Error?) {
         guard !disconnected else { return }
+        isReady = false
         disconnect()
         onDisconnect?(error)
     }

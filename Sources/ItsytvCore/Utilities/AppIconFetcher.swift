@@ -33,7 +33,7 @@ public enum AppIconFetcher {
         completion: @escaping (Data?) -> Void
     ) {
         guard builtInSymbols[bundleID] == nil else {
-            completion(nil)
+            DispatchQueue.main.async { completion(nil) }
             return
         }
 
@@ -61,8 +61,10 @@ public enum AppIconFetcher {
             return
         }
 
-        URLSession.shared.dataTask(with: url) { data, _, _ in
-            guard let data,
+        URLSession.shared.dataTask(with: url) { data, response, _ in
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let data,
                   let iconURL = parseIconURL(from: data, bundleID: bundleID, name: name) else {
                 fetchWithEntities(bundleID: bundleID, name: name, country: country, entities: Array(entities.dropFirst()), completion: completion)
                 return
@@ -84,8 +86,10 @@ public enum AppIconFetcher {
             return
         }
 
-        URLSession.shared.dataTask(with: url) { data, _, _ in
-            guard let data,
+        URLSession.shared.dataTask(with: url) { data, response, _ in
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let data,
                   let iconURL = parseIconURL(from: data, bundleID: bundleID, name: name) else {
                 log.debug("No icon found for \(bundleID) (\(name))")
                 DispatchQueue.main.async { completion(nil) }
@@ -125,10 +129,24 @@ public enum AppIconFetcher {
     }
 
     private static func downloadImageData(from url: URL, completion: @escaping (Data?) -> Void) {
-        URLSession.shared.dataTask(with: url) { data, _, _ in
+        URLSession.shared.dataTask(with: url) { data, response, _ in
+            let valid = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } == true
+                && data.map(isImageData) == true
             DispatchQueue.main.async {
-                completion(data)
+                completion(valid ? data : nil)
             }
         }.resume()
+    }
+
+    private static func isImageData(_ data: Data) -> Bool {
+        guard data.count >= 8 else { return false }
+        let bytes = [UInt8](data.prefix(12))
+        let png = bytes.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let jpeg = bytes.starts(with: [0xFF, 0xD8, 0xFF])
+        let gif = bytes.starts(with: Array("GIF8".utf8))
+        let webp = bytes.count >= 12
+            && bytes[0..<4] == Array("RIFF".utf8)[0..<4]
+            && bytes[8..<12] == Array("WEBP".utf8)[0..<4]
+        return png || jpeg || gif || webp
     }
 }

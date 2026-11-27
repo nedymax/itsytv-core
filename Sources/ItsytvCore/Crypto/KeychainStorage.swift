@@ -12,13 +12,11 @@ public enum KeychainStorage {
     public static func save(credentials: HAPCredentials, for deviceID: String) throws {
         let data = try JSONEncoder().encode(credentials)
 
-        // Delete existing entry first
-        let deleteQuery: [String: Any] = [
+        let itemQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: deviceID,
         ]
-        SecItemDelete(deleteQuery as CFDictionary)
 
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -28,9 +26,24 @@ public enum KeychainStorage {
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked,
         ]
 
-        let status = SecItemAdd(addQuery as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainError.saveFailed(status)
+        // Add first so a transient Keychain failure never destroys a working
+        // pairing. Existing records are updated in place when the add reports
+        // the expected duplicate-item status.
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecSuccess { return }
+        guard addStatus == errSecDuplicateItem else {
+            throw KeychainError.saveFailed(addStatus)
+        }
+
+        let updateStatus = SecItemUpdate(
+            itemQuery as CFDictionary,
+            [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked,
+            ] as CFDictionary
+        )
+        guard updateStatus == errSecSuccess else {
+            throw KeychainError.saveFailed(updateStatus)
         }
     }
 

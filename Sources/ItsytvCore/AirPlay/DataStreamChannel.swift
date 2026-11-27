@@ -35,6 +35,12 @@ final class DataStreamChannel: HAPChannel {
     private static let commCommand = Data("comm".utf8)
     private static let zeroCommand = Data(count: 4)
     private static let headerSize = 32
+    static let maxFrameSize = 4 * 1024 * 1024
+
+    static func isValidFrameSize(_ size: UInt32) -> Bool {
+        let totalSize = UInt64(size)
+        return totalSize >= UInt64(headerSize) && totalSize <= UInt64(maxFrameSize)
+    }
 
     override init() {
         // pyatv uses randrange(0x100000000, 0x1FFFFFFFF)
@@ -97,9 +103,10 @@ final class DataStreamChannel: HAPChannel {
             // Size field includes the 32-byte header itself
             let totalSize = Int(readUInt32BE(messageBuffer, offset: 0))
 
-            guard totalSize >= Self.headerSize else {
+            guard Self.isValidFrameSize(UInt32(totalSize)) else {
                 log.error("DataStream invalid size: \(totalSize)")
                 messageBuffer = Data()
+                disconnect()
                 break
             }
 
