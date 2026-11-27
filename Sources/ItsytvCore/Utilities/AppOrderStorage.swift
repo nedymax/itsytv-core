@@ -49,6 +49,16 @@ public enum AppOrderStorage {
         return nil
     }
 
+    /// Carry a saved layout over to a device's new identifier.
+    static func move(from oldDeviceID: String, to newDeviceID: String) {
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: key(for: oldDeviceID)) else { return }
+        if defaults.data(forKey: key(for: newDeviceID)) == nil {
+            defaults.set(data, forKey: key(for: newDeviceID))
+        }
+        defaults.removeObject(forKey: key(for: oldDeviceID))
+    }
+
     // MARK: - Legacy support
 
     /// Legacy save for callers that still pass flat bundle ID arrays.

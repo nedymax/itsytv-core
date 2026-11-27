@@ -177,7 +177,7 @@ enum TextInputSession {
         guard let obj else { return nil }
         // Dictionary form (test fixtures)
         if let dict = obj as? [String: Any], let val = dict["CF$UID"] as? Int {
-            return val
+            return val >= 0 ? val : nil
         }
         // CFKeyedArchiverUID — parse from description
         let desc = String(describing: obj)
@@ -186,7 +186,9 @@ enum TextInputSession {
               let endRange = desc[range.upperBound...].firstIndex(of: "}") else {
             return nil
         }
-        return Int(desc[range.upperBound..<endRange].trimmingCharacters(in: .whitespaces))
+        guard let val = Int(desc[range.upperBound..<endRange].trimmingCharacters(in: .whitespaces)),
+              val >= 0 else { return nil }
+        return val
     }
 
     // MARK: - Helpers

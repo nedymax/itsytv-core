@@ -21,7 +21,7 @@ final class PairVerify {
             case .missingTLVField(let f): return "Missing TLV field: \(f)"
             case .serverError(let c):
                 switch c {
-                case 2: return "Wrong PIN"
+                case 2: return "Apple TV rejected the pairing"
                 case 5: return "Too many attempts – try again later"
                 default: return "Apple TV error: \(c)"
                 }
@@ -30,13 +30,23 @@ final class PairVerify {
         }
     }
 
-    private let credentials: HAPCredentials
+    private let candidates: [HAPCredentials]
     private let ephemeralKey = Curve25519.KeyAgreement.PrivateKey()
     private var sharedSecret: SharedSecret?
     private var sessionKey: Data?
 
-    init(credentials: HAPCredentials) {
-        self.credentials = credentials
+    /// The candidate the Apple TV proved it holds the other half of.
+    /// Set once `processAndProve` succeeds.
+    private(set) var matchedCredentials: HAPCredentials?
+
+    convenience init(credentials: HAPCredentials) {
+        self.init(candidates: [credentials])
+    }
+
+    /// Verify against whichever of `candidates` the server identifies as. Used
+    /// to recognise an already-paired Apple TV that shows up under a new name.
+    init(candidates: [HAPCredentials]) {
+        self.candidates = candidates
     }
 
     // MARK: - M1: send ephemeral public key
@@ -91,6 +101,7 @@ final class PairVerify {
         let nonce = CryptoHelpers.padNonce("PV-Msg02")
         let symmetricKey = SymmetricKey(data: sessionKeyData)
         let edBytes = Data(encryptedData)
+        guard edBytes.count >= 16 else { throw Error.decryptionFailed }
         let tagStart = edBytes.count - 16
         let sealedBox = try ChaChaPoly.SealedBox(
             nonce: nonce,
@@ -107,9 +118,10 @@ final class PairVerify {
             throw Error.missingTLVField("signature")
         }
 
-        // Verify server identity matches stored credentials
+        // The identifier only selects which stored key to check against; it is
+        // the signature below that actually proves who we are talking to.
         let serverID = String(data: Data(serverIDData), encoding: .utf8) ?? ""
-        guard serverID == credentials.serverID else {
+        guard let credentials = candidates.first(where: { $0.serverID == serverID }) else {
             throw Error.identityMismatch
         }
 
@@ -150,6 +162,7 @@ final class PairVerify {
         let payload = OPACK.pack(.dictionary([
             ("_pd", .data(tlvOut)),
         ]))
+        matchedCredentials = credentials
         return CompanionFrame(type: .pairVerifyNext, payload: payload)
     }
 

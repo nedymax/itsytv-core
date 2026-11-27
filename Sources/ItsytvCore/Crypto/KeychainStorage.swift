@@ -45,8 +45,9 @@ public enum KeychainStorage {
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status != errSecSuccess {
-            log.error("load(\(deviceID)): SecItemCopyMatching failed with OSStatus \(status)")
+        // "Not found" is the normal answer for a device that was never paired.
+        if status != errSecSuccess && status != errSecItemNotFound {
+            log.error("load: SecItemCopyMatching failed with OSStatus \(status)")
         }
         guard status == errSecSuccess, let data = result as? Data else {
             return nil
@@ -55,7 +56,7 @@ public enum KeychainStorage {
         do {
             return try JSONDecoder().decode(HAPCredentials.self, from: data)
         } catch {
-            log.error("Failed to decode credentials for \(deviceID): \(error.localizedDescription)")
+            log.error("Failed to decode stored credentials: \(error.localizedDescription)")
             return nil
         }
     }
@@ -79,13 +80,13 @@ public enum KeychainStorage {
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status != errSecSuccess {
+        if status != errSecSuccess && status != errSecItemNotFound {
             log.error("allPairedDeviceIDs: SecItemCopyMatching failed with OSStatus \(status)")
         }
         guard status == errSecSuccess, let items = result as? [[String: Any]] else {
             return []
         }
-        log.error("allPairedDeviceIDs: found \(items.count) items")
+        log.debug("allPairedDeviceIDs: found \(items.count) items")
 
         return items.compactMap { $0[kSecAttrAccount as String] as? String }
     }

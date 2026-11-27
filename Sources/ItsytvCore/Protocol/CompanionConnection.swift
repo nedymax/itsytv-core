@@ -6,6 +6,10 @@ private let log = CoreLog(category: "Connection")
 
 /// Manages a TCP connection to an Apple TV's Companion Link service.
 /// Handles frame parsing, encryption, and request/response correlation.
+///
+/// Not thread-safe: everything, including the callbacks, runs on `CoreQueue.io`.
+/// The send nonce must advance in the same order frames hit the wire, so
+/// sending from several threads would desync the session.
 final class CompanionConnection {
     private var connection: NWConnection?
     private var buffer = Data()
@@ -13,6 +17,13 @@ final class CompanionConnection {
     private var nextXID: Int64
     private var pendingResponses: [Int64: (OPACK.Value) -> Void] = [:]
     private var keepAliveTimer: DispatchSourceTimer?
+    /// Set once `onDisconnect` has fired or `disconnect()` was called, so the
+    /// owner hears about a given link going away at most once.
+    private var isClosed = false
+    /// Frames in a row that failed to authenticate. One stray frame is simply
+    /// dropped; a run of them means the session keys no longer line up.
+    private var decryptFailures = 0
+    private static let maxDecryptFailures = 3
     var touchBaseTimestamp: TimeInterval = 0
 
     var onFrame: ((CompanionFrame) -> Void)?
@@ -33,15 +44,15 @@ final class CompanionConnection {
                 self?.onConnect?()
                 self?.startReceiving()
             case .failed(let error):
-                self?.onDisconnect?(error)
+                self?.close(notifying: error)
             case .cancelled:
-                self?.onDisconnect?(nil)
+                self?.close(notifying: nil)
             default:
                 break
             }
         }
 
-        connection.start(queue: .global(qos: .userInitiated))
+        connection.start(queue: CoreQueue.io)
         self.connection = connection
     }
 
@@ -63,7 +74,21 @@ final class CompanionConnection {
         connect(to: endpoint)
     }
 
+    /// Tear the link down on our side. Does not call `onDisconnect`.
     func disconnect() {
+        isClosed = true
+        teardown()
+    }
+
+    /// The link went away underneath us: release it and tell the owner, once.
+    private func close(notifying error: Swift.Error?) {
+        guard !isClosed else { return }
+        isClosed = true
+        teardown()
+        onDisconnect?(error)
+    }
+
+    private func teardown() {
         stopKeepAlive()
         connection?.cancel()
         connection = nil
@@ -79,7 +104,7 @@ final class CompanionConnection {
     /// Start sending periodic NoOp frames to keep the connection alive.
     func startKeepAlive(interval: TimeInterval = 30) {
         stopKeepAlive()
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        let timer = DispatchSource.makeTimerSource(queue: CoreQueue.io)
         timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in
             guard let self, self.connection != nil else { return }
@@ -189,49 +214,59 @@ final class CompanionConnection {
 
     private func startReceiving() {
         connection?.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
+            guard let self, !self.isClosed else { return }
             if let content {
-                log.debug("Received \(content.count) bytes on wire (buffer was \(self?.buffer.count ?? 0) bytes)")
-                self?.buffer.append(content)
-                self?.processBuffer()
+                log.debug("Received \(content.count) bytes on wire (buffer was \(self.buffer.count) bytes)")
+                self.receive(content)
+                guard !self.isClosed else { return }
             }
             if isComplete {
                 log.info("Connection complete (EOF)")
-                self?.onDisconnect?(nil)
+                self.close(notifying: nil)
             } else if let error {
                 log.error("Connection error: \(error.localizedDescription)")
-                self?.onDisconnect?(error)
+                self.close(notifying: error)
             } else {
-                self?.startReceiving()
+                self.startReceiving()
             }
         }
     }
 
+    /// Feed bytes off the wire into the frame parser.
+    func receive(_ data: Data) {
+        buffer.append(data)
+        processBuffer()
+    }
+
     private func processBuffer() {
-        while true {
-            guard let (frame, consumed) = CompanionFrame.parse(from: buffer) else { break }
+        while let (frame, consumed) = CompanionFrame.parse(from: buffer) {
+            buffer = Data(buffer.dropFirst(consumed))
 
             var processed = frame
 
-            // Decrypt if needed
-            if let crypto, !frame.payload.isEmpty,
-               (frame.type == .opackEncrypted || frame.type == .pairVerifyNext || frame.type == .pairSetupNext) {
-                // Reconstruct the header as AAD
-                let aad = Data([
-                    frame.type.rawValue,
-                    UInt8((frame.payload.count >> 16) & 0xFF),
-                    UInt8((frame.payload.count >> 8) & 0xFF),
-                    UInt8(frame.payload.count & 0xFF),
-                ])
+            // Once the session keys are in place the Apple TV encrypts every
+            // frame that carries a payload, whatever its type. A frame that
+            // doesn't authenticate was not sent by it and is never handed on.
+            if let crypto, !frame.payload.isEmpty {
                 do {
-                    let decrypted = try crypto.decrypt(frame.payload, aad: aad)
+                    let decrypted = try crypto.decrypt(frame.payload, aad: frame.header)
                     processed = CompanionFrame(type: frame.type, payload: decrypted)
+                    decryptFailures = 0
                 } catch {
-                    log.error("Decrypt failed: \(error.localizedDescription)")
+                    decryptFailures += 1
+                    log.error("Dropping frame that failed to decrypt: \(error.localizedDescription)")
+                    if decryptFailures >= Self.maxDecryptFailures {
+                        log.error("Session keys out of step, closing link")
+                        close(notifying: error)
+                        return
+                    }
+                    continue
                 }
             }
 
-            buffer = Data(buffer.dropFirst(consumed))
             onFrame?(processed)
+            // The frame handler may have torn the link down.
+            guard !isClosed else { return }
         }
     }
 }

@@ -266,6 +266,7 @@ final class PairSetup {
         let symmetricKey = SymmetricKey(data: encryptionKey)
 
         let edBytes = Data(encryptedData)
+        guard edBytes.count >= 16 else { throw Error.decryptionFailed }
         let tagStart = edBytes.count - 16
         let sealedBox = try ChaChaPoly.SealedBox(
             nonce: nonce,

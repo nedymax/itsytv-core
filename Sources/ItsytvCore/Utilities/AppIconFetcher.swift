@@ -54,14 +54,16 @@ public enum AppIconFetcher {
             return
         }
 
-        guard let url = URL(string: "https://itunes.apple.com/lookup?bundleId=\(bundleID)&entity=\(entity)&country=\(country)&limit=1") else {
+        guard let url = storeURL(path: "/lookup", query: [
+            "bundleId": bundleID, "entity": entity, "country": country, "limit": "1",
+        ]) else {
             fetchWithEntities(bundleID: bundleID, name: name, country: country, entities: Array(entities.dropFirst()), completion: completion)
             return
         }
 
         URLSession.shared.dataTask(with: url) { data, _, _ in
             guard let data,
-                  let iconURL = parseIconURL(from: data) else {
+                  let iconURL = parseIconURL(from: data, bundleID: bundleID, name: name) else {
                 fetchWithEntities(bundleID: bundleID, name: name, country: country, entities: Array(entities.dropFirst()), completion: completion)
                 return
             }
@@ -75,15 +77,16 @@ public enum AppIconFetcher {
         country: String,
         completion: @escaping (Data?) -> Void
     ) {
-        guard let encodedName = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://itunes.apple.com/search?term=\(encodedName)&entity=software&country=\(country)&limit=1") else {
+        guard let url = storeURL(path: "/search", query: [
+            "term": name, "entity": "software", "country": country, "limit": "5",
+        ]) else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
 
         URLSession.shared.dataTask(with: url) { data, _, _ in
             guard let data,
-                  let iconURL = parseIconURL(from: data) else {
+                  let iconURL = parseIconURL(from: data, bundleID: bundleID, name: name) else {
                 log.debug("No icon found for \(bundleID) (\(name))")
                 DispatchQueue.main.async { completion(nil) }
                 return
@@ -92,15 +95,33 @@ public enum AppIconFetcher {
         }.resume()
     }
 
-    private static func parseIconURL(from data: Data) -> URL? {
+    /// Bundle IDs and app names come from the Apple TV, so they are passed as
+    /// query items rather than spliced into a URL string.
+    private static func storeURL(path: String, query: KeyValuePairs<String, String>) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "itunes.apple.com"
+        components.path = path
+        components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        return components.url
+    }
+
+    /// Pick the artwork of the result that is actually this app. A name search
+    /// returns whatever ranks highest, so a result only counts if its bundle ID
+    /// or its exact name matches; no icon beats another app's icon.
+    static func parseIconURL(from data: Data, bundleID: String, name: String) -> URL? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let results = json["results"] as? [[String: Any]],
-              let first = results.first,
-              let urlString = first["artworkUrl512"] as? String
-                  ?? first["artworkUrl100"] as? String else {
+              let results = json["results"] as? [[String: Any]] else {
             return nil
         }
-        return URL(string: urlString)
+        let match = results.first { ($0["bundleId"] as? String) == bundleID }
+            ?? results.first { ($0["trackName"] as? String)?.caseInsensitiveCompare(name) == .orderedSame }
+        guard let match,
+              let urlString = match["artworkUrl512"] as? String ?? match["artworkUrl100"] as? String,
+              let url = URL(string: urlString), url.scheme == "https" else {
+            return nil
+        }
+        return url
     }
 
     private static func downloadImageData(from url: URL, completion: @escaping (Data?) -> Void) {

@@ -74,6 +74,7 @@ final class AirPlayPairVerify {
         // Decrypt server's proof
         let nonce = CryptoHelpers.padNonce("PV-Msg02")
         let edBytes = Data(encryptedData)
+        guard edBytes.count >= 16 else { throw Error.decryptionFailed }
         let tagStart = edBytes.count - 16
         let sealedBox = try ChaChaPoly.SealedBox(
             nonce: nonce,
@@ -93,7 +94,7 @@ final class AirPlayPairVerify {
         // Verify server identity
         let serverID = String(data: Data(serverIDData), encoding: .utf8) ?? ""
         guard serverID == credentials.serverID else {
-            log.error("Identity mismatch: expected \(self.credentials.serverID), got \(serverID)")
+            log.error("AirPlay server identity does not match the stored pairing")
             throw Error.identityMismatch
         }
 
@@ -131,6 +132,17 @@ final class AirPlayPairVerify {
             (.seqNo, Data([0x03])),
             (.encryptedData, encryptedOut),
         ])
+    }
+
+    // MARK: - M4: the Apple TV's verdict on our proof
+
+    /// Throws if the M4 response carries an error, i.e. the Apple TV did not
+    /// accept our proof and never switched to the derived keys.
+    func checkM4(_ responseData: Data) throws {
+        let tlvItems = TLV8.decode(responseData)
+        if let errorData = TLV8.find(.error, in: tlvItems), let code = errorData.first {
+            throw Error.serverError(code)
+        }
     }
 
     // MARK: - Derive HAP session keys

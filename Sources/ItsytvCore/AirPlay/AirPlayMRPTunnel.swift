@@ -9,6 +9,10 @@ private let log = CoreLog(category: "AirPlayMRPTunnel")
 /// Sequence: TCP connect → pair-verify → enable HAP encryption → SETUP event channel →
 /// connect event channel → RECORD → SETUP data channel → connect data channel →
 /// start feedback → call onReady.
+///
+/// The three channels each do their I/O on a queue of their own and call back
+/// there. Everything the tunnel does in response is moved onto `CoreQueue.io`,
+/// so its own state — and `MRPManager` above it — is only touched from one place.
 final class AirPlayMRPTunnel {
 
     var onMessage: ((MRP_ProtocolMessage) -> Void)?
@@ -33,22 +37,28 @@ final class AirPlayMRPTunnel {
         self.controlChannel = control
 
         control.onDisconnect = { [weak self] error in
-            log.info("AirPlay control channel disconnected")
-            self?.handleDisconnect(error)
+            CoreQueue.io.async {
+                log.info("AirPlay control channel disconnected")
+                self?.handleDisconnect(error)
+            }
         }
 
         control.connect(host: host, port: port) { [weak self] result in
-            switch result {
-            case .failure(let error):
-                log.error("AirPlay connect failed: \(error.localizedDescription)")
-                self?.handleDisconnect(error)
-            case .success:
-                self?.startPairVerify(credentials: credentials)
+            CoreQueue.io.async {
+                switch result {
+                case .failure(let error):
+                    log.error("AirPlay connect failed: \(error.localizedDescription)")
+                    self?.handleDisconnect(error)
+                case .success:
+                    self?.startPairVerify(credentials: credentials)
+                }
             }
         }
     }
 
+    /// Tear the tunnel down on our side. Does not call `onDisconnect`.
     func disconnect() {
+        disconnected = true
         stopHeartbeat()
         dataChannel?.onDisconnect = nil
         dataChannel?.disconnect()
@@ -71,7 +81,7 @@ final class AirPlayMRPTunnel {
 
     func startHeartbeat(interval: TimeInterval = 30) {
         stopHeartbeat()
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        let timer = DispatchSource.makeTimerSource(queue: CoreQueue.io)
         timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in
             guard self?.dataChannel != nil else { return }
@@ -96,12 +106,14 @@ final class AirPlayMRPTunnel {
         log.info("AirPlay starting pair-verify")
 
         controlChannel.pairVerify(credentials: credentials) { [weak self] result in
-            switch result {
-            case .failure(let error):
-                log.error("AirPlay pair-verify failed: \(error.localizedDescription)")
-                self?.handleDisconnect(error)
-            case .success(let verify):
-                self?.enableControlEncryption(verify: verify, credentials: credentials)
+            CoreQueue.io.async {
+                switch result {
+                case .failure(let error):
+                    log.error("AirPlay pair-verify failed: \(error.localizedDescription)")
+                    self?.handleDisconnect(error)
+                case .success(let verify):
+                    self?.enableControlEncryption(verify: verify, credentials: credentials)
+                }
             }
         }
     }
@@ -122,12 +134,14 @@ final class AirPlayMRPTunnel {
         guard let controlChannel else { return }
 
         controlChannel.setupEventChannel(clientID: credentials.clientID) { [weak self] result in
-            switch result {
-            case .failure(let error):
-                log.error("AirPlay event channel setup failed: \(error.localizedDescription)")
-                self?.handleDisconnect(error)
-            case .success(let eventPort):
-                self?.connectEventChannel(port: eventPort, verify: verify)
+            CoreQueue.io.async {
+                switch result {
+                case .failure(let error):
+                    log.error("AirPlay event channel setup failed: \(error.localizedDescription)")
+                    self?.handleDisconnect(error)
+                case .success(let eventPort):
+                    self?.connectEventChannel(port: eventPort, verify: verify)
+                }
             }
         }
     }
@@ -150,22 +164,28 @@ final class AirPlayMRPTunnel {
         // The Apple TV sends HTTP requests on the event channel.
         // We must reply with 200 OK or it tears down the session.
         event.onData = { [weak self] data in
-            self?.handleEventChannelData(data)
+            CoreQueue.io.async {
+                self?.handleEventChannelData(data)
+            }
         }
 
         event.onDisconnect = { [weak self] error in
-            log.info("AirPlay event channel disconnected")
-            self?.handleDisconnect(error)
+            CoreQueue.io.async {
+                log.info("AirPlay event channel disconnected")
+                self?.handleDisconnect(error)
+            }
         }
 
         event.connect(host: host, port: port, outputKey: keys.output, inputKey: keys.input) { [weak self] result in
-            switch result {
-            case .failure(let error):
-                log.error("AirPlay event channel connect failed: \(error.localizedDescription)")
-                self?.handleDisconnect(error)
-            case .success:
-                log.info("AirPlay event channel connected")
-                self?.sendRecordThenSetupData(verify: verify)
+            CoreQueue.io.async {
+                switch result {
+                case .failure(let error):
+                    log.error("AirPlay event channel connect failed: \(error.localizedDescription)")
+                    self?.handleDisconnect(error)
+                case .success:
+                    log.info("AirPlay event channel connected")
+                    self?.sendRecordThenSetupData(verify: verify)
+                }
             }
         }
     }
@@ -174,13 +194,15 @@ final class AirPlayMRPTunnel {
         guard let controlChannel else { return }
 
         controlChannel.sendRecord { [weak self] result in
-            switch result {
-            case .failure(let error):
-                log.error("AirPlay RECORD failed: \(error.localizedDescription)")
-                self?.handleDisconnect(error)
-            case .success:
-                log.info("AirPlay RECORD sent, setting up data channel")
-                self?.setupDataChannel(verify: verify)
+            CoreQueue.io.async {
+                switch result {
+                case .failure(let error):
+                    log.error("AirPlay RECORD failed: \(error.localizedDescription)")
+                    self?.handleDisconnect(error)
+                case .success:
+                    log.info("AirPlay RECORD sent, setting up data channel")
+                    self?.setupDataChannel(verify: verify)
+                }
             }
         }
     }
@@ -191,12 +213,14 @@ final class AirPlayMRPTunnel {
         let seed = UInt64.random(in: 0...UInt64(Int.max))
 
         controlChannel.setupDataStream(seed: seed) { [weak self] result in
-            switch result {
-            case .failure(let error):
-                log.error("AirPlay data channel setup failed: \(error.localizedDescription)")
-                self?.handleDisconnect(error)
-            case .success(let dataPort):
-                self?.connectDataChannel(port: dataPort, seed: seed, verify: verify)
+            CoreQueue.io.async {
+                switch result {
+                case .failure(let error):
+                    log.error("AirPlay data channel setup failed: \(error.localizedDescription)")
+                    self?.handleDisconnect(error)
+                case .success(let dataPort):
+                    self?.connectDataChannel(port: dataPort, seed: seed, verify: verify)
+                }
             }
         }
     }
@@ -217,23 +241,29 @@ final class AirPlayMRPTunnel {
         self.dataChannel = data
 
         data.onProtobuf = { [weak self] message in
-            self?.onMessage?(message)
+            CoreQueue.io.async {
+                self?.onMessage?(message)
+            }
         }
 
         data.onDisconnect = { [weak self] error in
-            log.info("AirPlay data channel disconnected")
-            self?.handleDisconnect(error)
+            CoreQueue.io.async {
+                log.info("AirPlay data channel disconnected")
+                self?.handleDisconnect(error)
+            }
         }
 
         data.connect(host: host, port: port, outputKey: keys.output, inputKey: keys.input) { [weak self] result in
-            switch result {
-            case .failure(let error):
-                log.error("AirPlay data channel connect failed: \(error.localizedDescription)")
-                self?.handleDisconnect(error)
-            case .success:
-                log.info("AirPlay tunnel fully established")
-                self?.controlChannel?.startFeedback()
-                self?.onReady?()
+            CoreQueue.io.async {
+                switch result {
+                case .failure(let error):
+                    log.error("AirPlay data channel connect failed: \(error.localizedDescription)")
+                    self?.handleDisconnect(error)
+                case .success:
+                    log.info("AirPlay tunnel fully established")
+                    self?.controlChannel?.startFeedback()
+                    self?.onReady?()
+                }
             }
         }
     }
@@ -242,16 +272,25 @@ final class AirPlayMRPTunnel {
 
     private var eventBuffer = Data()
 
+    /// Largest request body we will buffer on the event channel.
+    private static let maxEventBodyLength = 1024 * 1024
+
     private func handleEventChannelData(_ data: Data) {
         eventBuffer.append(data)
+        // One read can carry several requests.
+        while respondToNextEventRequest() {}
+    }
 
+    /// Answers the first complete request in `eventBuffer`. Returns false when
+    /// there isn't one yet.
+    private func respondToNextEventRequest() -> Bool {
         // Look for HTTP request header end (\r\n\r\n)
-        guard let headerEnd = findCRLFCRLF(in: eventBuffer) else { return }
+        guard let headerEnd = findCRLFCRLF(in: eventBuffer) else { return false }
 
         let headerData = Data(eventBuffer[..<headerEnd])
         guard let headerStr = String(data: headerData, encoding: .utf8) else {
             eventBuffer = Data()
-            return
+            return false
         }
 
         // Parse Content-Length to know if there's a body
@@ -261,7 +300,13 @@ final class AirPlayMRPTunnel {
         var proto = "RTSP/1.0"
         for line in headerStr.components(separatedBy: "\r\n") {
             if line.lowercased().hasPrefix("content-length:") {
-                contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                let value = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                guard let length = Int(value), (0...Self.maxEventBodyLength).contains(length) else {
+                    log.error("Event channel request has a bad Content-Length")
+                    eventBuffer = Data()
+                    return false
+                }
+                contentLength = length
             } else if line.lowercased().hasPrefix("cseq:") {
                 cseq = line.dropFirst("cseq:".count).trimmingCharacters(in: .whitespaces)
             } else if line.lowercased().hasPrefix("server:") {
@@ -279,7 +324,7 @@ final class AirPlayMRPTunnel {
 
         let bodyStart = headerEnd + 4
         let totalNeeded = bodyStart + contentLength
-        guard eventBuffer.count >= totalNeeded else { return }
+        guard eventBuffer.count >= totalNeeded else { return false }
 
         log.info("Event channel request: \(lines.first ?? "?")")
 
@@ -300,6 +345,7 @@ final class AirPlayMRPTunnel {
 
         eventChannel?.send(Data(response.utf8))
         log.info("Event channel responded with 200 OK")
+        return true
     }
 
     private func findCRLFCRLF(in data: Data) -> Int? {
@@ -318,9 +364,11 @@ final class AirPlayMRPTunnel {
 
     // MARK: - Disconnect handling
 
+    /// Every failure, during setup or later, on any of the three channels,
+    /// funnels through here so the owner is told exactly once and nothing is
+    /// left half-open.
     private func handleDisconnect(_ error: Swift.Error?) {
         guard !disconnected else { return }
-        disconnected = true
         disconnect()
         onDisconnect?(error)
     }
