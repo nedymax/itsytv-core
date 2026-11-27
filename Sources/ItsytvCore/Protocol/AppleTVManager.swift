@@ -77,6 +77,9 @@ enum TouchMotionProfile {
 
 /// Orchestrates the full lifecycle of connecting to an Apple TV:
 /// discovery -> pair-setup (if needed) -> pair-verify -> encrypted commands.
+///
+/// Use from the main thread. All protocol callbacks arrive there too (`CoreQueue`),
+/// so nothing in here needs a lock.
 @Observable
 public final class AppleTVManager {
     /// Use an app-group `UserDefaults` instance when the app and widget extension
@@ -110,16 +113,40 @@ public final class AppleTVManager {
 
     public var connectedDeviceID: String? { connectedDevice?.id }
 
+    /// Called after a pairing was moved because its Apple TV reappeared under a
+    /// new name, so the app can carry over whatever it keys by device ID.
+    public var onDeviceIdentifierChanged: ((_ oldID: String, _ newID: String) -> Void)?
+
     private var connection: CompanionConnection?
     private var pairSetup: PairSetup?
     private var partialCredentials: HAPCredentials?
     private var currentCredentials: HAPCredentials?
     private var connectedDevice: AppleTVDevice?
 
+    /// True once the companion link is verified and its session is up. Until
+    /// then the link must not carry commands: they would go out unencrypted.
+    private var companionReady = false
+    private var companionReadySince: TimeInterval = 0
+    private var readyConnection: CompanionConnection? { companionReady ? connection : nil }
+
+    /// Bumped on every connect and disconnect so delayed work can tell that the
+    /// session it was scheduled for is gone.
+    private var sessionID: UInt64 = 0
+
     /// Text input session state — kept alive while connected.
     private var textInputSessionUUID: Data?
     private var sentText = ""
-    private var pendingCompanionCommands: [() -> Void] = []
+
+    private struct PendingCommand {
+        let enqueuedAt: TimeInterval
+        let run: () -> Void
+    }
+    /// Commands issued while no link is up; replayed once it is. Bounded in
+    /// size and age so a late connection doesn't fire a stale burst of presses.
+    private var pendingCompanionCommands: [PendingCommand] = []
+    private static let maxPendingCommands = 8
+    private static let pendingCommandLifetime: TimeInterval = 10
+
     private var mrpRetryCount = 0
     private static let maxMRPRetries = 3
     private var mrpRetryWorkItem: DispatchWorkItem?
@@ -127,7 +154,24 @@ public final class AppleTVManager {
     private var mrpConnectionGeneration: UInt64 = 0
     private var isReconnecting = false
     private var companionRetryCount = 0
-    private static let maxCompanionRetries = 3
+    private static let maxCompanionRetries = 5
+    /// A link that stayed up this long counts as healthy, so the next drop
+    /// reconnects immediately instead of backing off.
+    private static let stableLinkInterval: TimeInterval = 10
+    private static let connectTimeout: TimeInterval = 15
+
+    /// Stored pairings whose Bonjour name is not on the network. If the Apple TV
+    /// we are connecting to proves it holds one of them, it was renamed.
+    private var renameCandidates: [(deviceID: String, credentials: HAPCredentials)] = []
+    private var pendingRename: (oldID: String, credentials: HAPCredentials)?
+
+    private enum Message {
+        static func unreachable(_ name: String?) -> String {
+            "Couldn't reach \(name ?? "the Apple TV"). Make sure it's on and on the same network."
+        }
+        static let pairingRejected = "This Apple TV no longer recognises this pairing. Unpair it and pair again."
+        static let identityChanged = "This Apple TV's identity has changed. If you reset it, unpair it and pair again."
+    }
 
     private let discovery = DeviceDiscovery()
 
@@ -181,65 +225,117 @@ public final class AppleTVManager {
         self.connectedDevice = device
         self.connectedDeviceName = device.name
         LastConnectedDeviceStorage.save(device)
+        scheduleConnectTimeout()
 
-        let conn = CompanionConnection()
-        self.connection = conn
-
-        conn.onDisconnect = { [weak self] error in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                // Once connected or mid-verify after pairing, the companion link
-                // closing is expected — MRP runs over the AirPlay tunnel.
-                if self.connectionStatus == .connected || self.currentCredentials != nil {
-                    log.info("Companion link closed while session active — reconnecting")
-                    self.connection?.stopKeepAlive()
-                    self.connection?.stopTextInput()
-                    self.connection = nil
-                    self.textInputSessionUUID = nil
-                    self.sentText = ""
-                    self.reconnectCompanion()
-                    return
-                }
-                if let error {
-                    self.connectionStatus = .error(error.localizedDescription)
-                } else {
-                    self.connectionStatus = .disconnected
-                }
-                self.connectedDeviceName = nil
-                self.connectedDevice = nil
-            }
-        }
-
-        conn.onFrame = { [weak self] frame in
-            self?.handleFrame(frame)
-        }
-
-        // Check for stored credentials (keyed by rpBA)
+        // Check for stored credentials (keyed by Bonjour service name)
         if let credentials = KeychainStorage.load(for: device.id) {
             // Already paired — do pair-verify when connection is ready
             self.currentCredentials = credentials
-            connectedDeviceName = device.name
-
-            conn.onConnect = { [weak self] in
-                self?.startPairVerify(credentials: credentials)
+            openCompanionLink(to: device) { [weak self] in
+                self?.startPairVerify(candidates: [credentials])
             }
-            conn.connectToService(name: device.name)
-        } else {
-            // Need to pair first
-            connectedDeviceName = device.name
-            DispatchQueue.main.async {
-                self.connectionStatus = .pairing
-            }
-
-            conn.onConnect = { [weak self] in
-                guard let self, let conn = self.connection else { return }
-                let setup = PairSetup(connection: conn)
-                self.pairSetup = setup
-                let m1Frame = setup.startPairing()
-                conn.send(frame: m1Frame)
-            }
-            conn.connectToService(name: device.name)
+            return
         }
+
+        // Nothing is stored under this name. The name is user-editable, so
+        // before asking for a PIN, see whether this is an Apple TV we already
+        // paired with: pair-verify against the pairings whose own name has
+        // gone missing. Its signature decides, not the name.
+        let orphans = orphanedPairings()
+        guard !orphans.isEmpty else {
+            startPairSetup(with: device)
+            return
+        }
+        renameCandidates = orphans
+        openCompanionLink(to: device) { [weak self] in
+            self?.startPairVerify(candidates: orphans.map(\.credentials))
+        }
+    }
+
+    /// Open a companion link and route its callbacks here for as long as it is
+    /// the current one. A link that has been replaced can no longer affect us.
+    private func openCompanionLink(to device: AppleTVDevice, onConnect: @escaping () -> Void) {
+        let conn = CompanionConnection()
+        self.connection = conn
+
+        conn.onDisconnect = { [weak self, weak conn] error in
+            guard let self, let conn, self.connection === conn else { return }
+            self.handleCompanionLinkClosed(error)
+        }
+        conn.onFrame = { [weak self, weak conn] frame in
+            guard let self, let conn, self.connection === conn else { return }
+            self.handleFrame(frame)
+        }
+        conn.onConnect = { [weak self, weak conn] in
+            guard let self, let conn, self.connection === conn else { return }
+            onConnect()
+        }
+        conn.connectToService(name: device.name)
+    }
+
+    private func startPairSetup(with device: AppleTVDevice) {
+        connectionStatus = .pairing
+        openCompanionLink(to: device) { [weak self] in
+            guard let self, let conn = self.connection else { return }
+            let setup = PairSetup(connection: conn)
+            self.pairSetup = setup
+            conn.send(frame: setup.startPairing())
+        }
+    }
+
+    /// The Apple TV or the network closed the current companion link.
+    private func handleCompanionLinkClosed(_ error: Swift.Error?) {
+        connection = nil
+        textInputSessionUUID = nil
+        sentText = ""
+        pendingPairVerify = nil
+        touchIsActive = false
+        if companionReady, ProcessInfo.processInfo.systemUptime - companionReadySince >= Self.stableLinkInterval {
+            companionRetryCount = 0
+        }
+        companionReady = false
+
+        // We were only checking for a renamed Apple TV; pair normally instead.
+        if !renameCandidates.isEmpty, let device = connectedDevice {
+            renameCandidates = []
+            startPairSetup(with: device)
+            return
+        }
+
+        // Once we hold credentials the link closing is expected — the Apple TV
+        // drops it when idle and MRP carries on over the AirPlay tunnel.
+        if currentCredentials != nil {
+            log.info("Companion link closed while session active — reconnecting")
+            scheduleCompanionReconnect()
+            return
+        }
+
+        if let error {
+            fail(with: error.localizedDescription)
+        } else {
+            disconnect()
+        }
+    }
+
+    /// Give up on a connect attempt that never got anywhere. Without this a
+    /// device that is off leaves us in `.connecting` forever.
+    private func scheduleConnectTimeout() {
+        let session = sessionID
+        CoreQueue.io.asyncAfter(deadline: .now() + Self.connectTimeout) { [weak self] in
+            guard let self, self.sessionID == session, self.connectionStatus == .connecting else { return }
+            log.warning("Connect timed out")
+            self.fail(with: Message.unreachable(self.connectedDeviceName))
+        }
+    }
+
+    /// End the session with an error the user should see. The device is kept
+    /// so the UI can still name it and offer to unpair it.
+    private func fail(with message: String) {
+        let device = connectedDevice
+        disconnect(clearPendingCommands: true)
+        connectedDevice = device
+        connectedDeviceName = device?.name
+        connectionStatus = .error(message)
     }
 
     public func disconnect() {
@@ -247,7 +343,8 @@ public final class AppleTVManager {
     }
 
     private func disconnect(clearPendingCommands: Bool) {
-        connection?.stopTextInput()
+        sessionID &+= 1
+        readyConnection?.stopTextInput()
         mrpConnectionGeneration &+= 1
         mrpRetryWorkItem?.cancel()
         mrpRetryWorkItem = nil
@@ -257,13 +354,21 @@ public final class AppleTVManager {
         mrpConnectionError = nil
         connection?.disconnect()
         connection = nil
+        companionReady = false
         connectionStatus = .disconnected
         connectedDeviceName = nil
         connectedDevice = nil
         currentCredentials = nil
+        pairSetup = nil
+        partialCredentials = nil
+        pendingM2 = nil
+        pendingPairVerify = nil
+        renameCandidates = []
+        pendingRename = nil
         textInputSessionUUID = nil
         keyboardFocused = false
         sentText = ""
+        touchIsActive = false
         mrpRetryCount = 0
         companionRetryCount = 0
         isReconnecting = false
@@ -271,6 +376,10 @@ public final class AppleTVManager {
         osVersion = nil
         if clearPendingCommands {
             pendingCompanionCommands.removeAll()
+        }
+        // Discovery is paused while connected; pick it back up.
+        if isScanning {
+            discovery.resume()
         }
     }
 
@@ -281,7 +390,7 @@ public final class AppleTVManager {
 
         // We should have received M2 by now (stored in pendingM2)
         guard let m2 = pendingM2 else {
-            connectionStatus = .error("No challenge received from Apple TV")
+            fail(with: "No challenge received from Apple TV")
             return
         }
 
@@ -289,9 +398,7 @@ public final class AppleTVManager {
             let m3Frame = try pairSetup.processChallengeAndProve(m2Frame: m2, pin: pin)
             connection.send(frame: m3Frame)
         } catch {
-            DispatchQueue.main.async {
-                self.connectionStatus = .error(error.localizedDescription)
-            }
+            fail(with: error.localizedDescription)
         }
     }
 
@@ -368,7 +475,7 @@ public final class AppleTVManager {
         touchVirtualY = TouchMotionProfile.center
         touchLastSendTime = 0
         touchIsActive = true
-        connection?.sendTouchEvent(
+        readyConnection?.sendTouchEvent(
             x: Int64(TouchMotionProfile.center),
             y: Int64(TouchMotionProfile.center),
             phase: .press
@@ -433,7 +540,7 @@ public final class AppleTVManager {
     /// Sends only the diff: appends new characters when typing forward,
     /// or clears and re-types when characters are deleted (backspace).
     public func updateRemoteText(_ newText: String) {
-        guard let connection else { return }
+        guard let connection = readyConnection else { return }
 
         let ensureSession: (@escaping (Data) -> Void) -> Void = { [weak self] handler in
             if let uuid = self?.textInputSessionUUID {
@@ -509,7 +616,7 @@ public final class AppleTVManager {
             if isWithinTouchBounds(x: targetX, y: targetY) {
                 touchVirtualX = targetX
                 touchVirtualY = targetY
-                connection?.sendTouchEvent(
+                readyConnection?.sendTouchEvent(
                     x: Int64(touchVirtualX.rounded()),
                     y: Int64(touchVirtualY.rounded()),
                     phase: .hold
@@ -525,7 +632,7 @@ public final class AppleTVManager {
 
             touchVirtualX = clampTouchCoordinate(touchVirtualX + remainingX * clampedFraction)
             touchVirtualY = clampTouchCoordinate(touchVirtualY + remainingY * clampedFraction)
-            connection?.sendTouchEvent(
+            readyConnection?.sendTouchEvent(
                 x: Int64(touchVirtualX.rounded()),
                 y: Int64(touchVirtualY.rounded()),
                 phase: .release
@@ -535,7 +642,7 @@ public final class AppleTVManager {
             remainingY *= 1 - clampedFraction
             touchVirtualX = TouchMotionProfile.center
             touchVirtualY = TouchMotionProfile.center
-            connection?.sendTouchEvent(
+            readyConnection?.sendTouchEvent(
                 x: Int64(TouchMotionProfile.center),
                 y: Int64(TouchMotionProfile.center),
                 phase: .press
@@ -561,7 +668,7 @@ public final class AppleTVManager {
     private func finishTouch() {
         guard touchIsActive else { return }
 
-        connection?.sendTouchEvent(
+        readyConnection?.sendTouchEvent(
             x: Int64(touchVirtualX.rounded()),
             y: Int64(touchVirtualY.rounded()),
             phase: .release
@@ -623,9 +730,7 @@ public final class AppleTVManager {
         switch seq {
         case 0x02: // M2: got salt + server public key, need PIN
             pendingM2 = frame
-            DispatchQueue.main.async {
-                self.connectionStatus = .pairing
-            }
+            connectionStatus = .pairing
 
         case 0x04: // M4: got server proof, send M5
             do {
@@ -634,9 +739,7 @@ public final class AppleTVManager {
                 connection?.send(frame: m5Frame)
             } catch {
                 log.error("Pair-setup M4/M5 failed: \(error.localizedDescription)")
-                DispatchQueue.main.async {
-                    self.connectionStatus = .error(error.localizedDescription)
-                }
+                fail(with: error.localizedDescription)
             }
 
         case 0x06: // M6: got server identity, pairing complete
@@ -654,12 +757,13 @@ public final class AppleTVManager {
                 }
 
                 self.currentCredentials = credentials
-                startPairVerify(credentials: credentials)
+                self.pairSetup = nil
+                self.partialCredentials = nil
+                self.pendingM2 = nil
+                startPairVerify(candidates: [credentials])
             } catch {
                 log.error("Pair-setup M6 failed: \(error.localizedDescription)")
-                DispatchQueue.main.async {
-                    self.connectionStatus = .error(error.localizedDescription)
-                }
+                fail(with: error.localizedDescription)
             }
 
         default:
@@ -667,9 +771,9 @@ public final class AppleTVManager {
         }
     }
 
-    private func startPairVerify(credentials: HAPCredentials) {
+    private func startPairVerify(candidates: [HAPCredentials]) {
         guard let connection else { return }
-        let verify = PairVerify(credentials: credentials)
+        let verify = PairVerify(candidates: candidates)
         self.pendingPairVerify = verify
         let m1 = verify.startVerify()
         connection.send(frame: m1)
@@ -693,66 +797,107 @@ public final class AppleTVManager {
         case 0x02: // M2: got server ephemeral + encrypted proof
             do {
                 let m3Frame = try verify.processAndProve(m2Frame: frame)
+                if !renameCandidates.isEmpty, let matched = verify.matchedCredentials {
+                    // A paired Apple TV under a new name. The move is only
+                    // committed once it accepts our half of the handshake.
+                    if let old = renameCandidates.first(where: { $0.credentials.serverID == matched.serverID }) {
+                        pendingRename = (oldID: old.deviceID, credentials: matched)
+                    }
+                    renameCandidates = []
+                    currentCredentials = matched
+                }
                 connection?.send(frame: m3Frame)
             } catch {
                 log.error("Pair-verify M2 failed: \(error.localizedDescription)")
-
-                // Identity mismatch means the Apple TV was factory-reset or replaced.
-                // Delete stale credentials and start fresh pairing automatically.
-                if let device = connectedDevice, case .identityMismatch = error as? PairVerify.Error {
-                    log.info("Identity mismatch for \(device.id) — deleting stale credentials and re-pairing")
-                    KeychainStorage.delete(for: device.id)
-                    currentCredentials = nil
-                    connection?.disconnect()
-                    connection = nil
-                    connect(to: device)
-                    return
-                }
-
-                if isReconnecting {
-                    log.info("Pair-verify failed during reconnect — retrying")
-                    connection?.disconnect()
-                    connection = nil
-                    if companionRetryCount < Self.maxCompanionRetries {
-                        companionRetryCount += 1
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [weak self] in
-                            self?.reconnectCompanion()
-                        }
-                    } else {
-                        log.warning("Companion reconnect retries exhausted")
-                        companionRetryCount = 0
-                        isReconnecting = false
-                    }
-                } else {
-                    let message: String
-                    if error is CryptoKit.CryptoKitError {
-                        message = "Pairing credentials are invalid — try unpairing and pairing again"
-                    } else {
-                        message = error.localizedDescription
-                    }
-                    DispatchQueue.main.async {
-                        self.connectionStatus = .error(message)
-                    }
-                }
+                handlePairVerifyFailure(error)
             }
 
         case 0x04: // M4: verify complete, enable encryption
-            if let crypto = verify.deriveTransportKeys() {
-                connection?.enableEncryption(crypto)
-                isReconnecting = false
-                companionRetryCount = 0
-                log.info("Pair-verify complete, encrypted session established")
-                self.startSession()
-            } else {
-                log.error("Failed to derive transport keys")
-                DispatchQueue.main.async {
-                    self.connectionStatus = .error("Failed to derive session keys")
-                }
+            // An M4 that carries an error means the Apple TV refused our proof —
+            // typically because the pairing was removed on its side. It has not
+            // switched to the session keys, so carrying on would just hang.
+            if let errorData = TLV8.find(.error, in: tlv), let code = errorData.first {
+                log.error("Apple TV rejected pair-verify (error \(code))")
+                fail(with: Message.pairingRejected)
+                return
             }
+            guard let crypto = verify.deriveTransportKeys() else {
+                log.error("Failed to derive transport keys")
+                fail(with: "Failed to derive session keys")
+                return
+            }
+            connection?.enableEncryption(crypto)
+            isReconnecting = false
+            commitPendingRename()
+            log.info("Pair-verify complete, encrypted session established")
+            self.startSession()
 
         default:
             break
         }
+    }
+
+    private func handlePairVerifyFailure(_ error: Swift.Error) {
+        // We were only checking whether this is a renamed Apple TV we already
+        // know. It isn't, so pair from scratch on a fresh link.
+        if !renameCandidates.isEmpty {
+            renameCandidates = []
+            pendingPairVerify = nil
+            connection?.disconnect()
+            connection = nil
+            if let device = connectedDevice {
+                startPairSetup(with: device)
+            }
+            return
+        }
+
+        // The device answering to this name is not the one we paired with. It
+        // may have been reset or replaced, but anything on the network can also
+        // claim a name, so the stored pairing is left alone and the user decides.
+        if case .identityMismatch = error as? PairVerify.Error {
+            fail(with: Message.identityChanged)
+            return
+        }
+
+        if isReconnecting {
+            log.info("Pair-verify failed during reconnect — retrying")
+            connection?.disconnect()
+            connection = nil
+            scheduleCompanionReconnect()
+            return
+        }
+
+        if error is CryptoKit.CryptoKitError {
+            fail(with: "Pairing credentials are invalid — try unpairing and pairing again")
+        } else {
+            fail(with: error.localizedDescription)
+        }
+    }
+
+    /// Stored pairings whose Bonjour name is not on the network right now.
+    private func orphanedPairings() -> [(deviceID: String, credentials: HAPCredentials)] {
+        let visible = Set(discoveredDevices.map(\.id))
+        return KeychainStorage.allPairedDeviceIDs()
+            .filter { !visible.contains($0) }
+            .compactMap { id in
+                KeychainStorage.load(for: id).map { (deviceID: id, credentials: $0) }
+            }
+    }
+
+    /// Move a pairing to the name its Apple TV now goes by.
+    private func commitPendingRename() {
+        guard let rename = pendingRename, let device = connectedDevice else { return }
+        pendingRename = nil
+        log.info("Paired Apple TV reappeared under a new name — moving its pairing")
+        do {
+            try KeychainStorage.save(credentials: rename.credentials, for: device.id)
+        } catch {
+            log.error("Failed to move pairing: \(error.localizedDescription)")
+            return
+        }
+        KeychainStorage.delete(for: rename.oldID)
+        AppOrderStorage.move(from: rename.oldID, to: device.id)
+        onDeviceIdentifierChanged?(rename.oldID, device.id)
     }
 
     private func startSession() {
@@ -773,7 +918,7 @@ public final class AppleTVManager {
         ) { [weak self] response in
             guard let osV = response["_c"]?["_osV"]?.stringValue else { return }
             log.info("Apple TV osVersion=\(osV)")
-            DispatchQueue.main.async { self?.osVersion = osV }
+            self?.osVersion = osV
         }
     }
 
@@ -789,16 +934,20 @@ public final class AppleTVManager {
     }
 
     private func startCompanionSession() {
-        connection?.startSession { [weak self] sid in
+        guard let conn = connection else { return }
+        // Everything below is tied to `conn`: if the link has been replaced or
+        // torn down by the time a reply or timer comes in, it is ignored.
+        conn.startSession { [weak self, weak conn] sid in
+            guard let self, let conn, self.connection === conn else { return }
             if let sid {
                 log.info("Session ready, SID=0x\(String(sid, radix: 16))")
             } else {
                 log.warning("Session start failed, attempting fetchApps anyway")
             }
-            self?.connection?.startKeepAlive()
-            self?.connection?.startTouchSession()
+            conn.startKeepAlive()
+            conn.startTouchSession()
             // Start text input listener (like pyatv does on connect)
-            self?.connection?.startTextInput { [weak self] response in
+            conn.startTextInput { [weak self] response in
                 if let content = response["_c"],
                    let tiData = content["_tiD"]?.dataValue,
                    let result = try? TextInputSession.decodeStartResponse(tiData) {
@@ -810,67 +959,86 @@ public final class AppleTVManager {
             // tvOS the device replies harmlessly or ignores it — the 2 s
             // timeout below makes sure we still proceed in either case.
             var didProceed = false
-            let proceed: () -> Void = { [weak self] in
-                DispatchQueue.main.async {
-                    guard !didProceed else { return }
-                    didProceed = true
-                    self?.connectionStatus = .connected
-                    self?.discovery.pause()
-                    self?.flushPendingCompanionCommands()
-                    self?.fetchApps()
-                }
+            let proceed: () -> Void = { [weak self, weak conn] in
+                guard !didProceed else { return }
+                didProceed = true
+                guard let self, let conn, self.connection === conn else { return }
+                self.companionReady = true
+                self.companionReadySince = ProcessInfo.processInfo.systemUptime
+                self.connectionStatus = .connected
+                self.discovery.pause()
+                self.flushPendingCompanionCommands()
+                self.fetchApps()
             }
-            self?.connection?.startTVRCSession { proceed() }
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2) {
+            conn.startTVRCSession { proceed() }
+            CoreQueue.io.asyncAfter(deadline: .now() + 2) {
                 proceed()
             }
+        }
+    }
+
+    /// Bring the companion link back after it dropped. The first attempt is
+    /// immediate; if the link keeps failing, back off and eventually stop.
+    private func scheduleCompanionReconnect() {
+        guard companionRetryCount < Self.maxCompanionRetries else {
+            log.warning("Companion reconnect retries exhausted")
+            companionRetryCount = 0
+            isReconnecting = false
+            // With the MRP tunnel still up the Apple TV is clearly there; the
+            // next command brings the link back. Otherwise nothing is left.
+            if connectionStatus != .connected || !isMRPConnected {
+                fail(with: Message.unreachable(connectedDeviceName))
+            }
+            return
+        }
+
+        let delay: TimeInterval = companionRetryCount == 0 ? 0 : min(pow(2, Double(companionRetryCount - 1)), 8)
+        companionRetryCount += 1
+        isReconnecting = true
+
+        let session = sessionID
+        CoreQueue.io.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.sessionID == session, self.connection == nil else { return }
+            self.reconnectCompanion()
         }
     }
 
     private func reconnectCompanion() {
         guard let device = connectedDevice, let credentials = currentCredentials else {
             log.warning("Cannot reconnect companion: no device or credentials")
+            isReconnecting = false
             return
         }
 
-        isReconnecting = true
         log.info("Reconnecting companion link to \(device.name)")
-        let conn = CompanionConnection()
-        self.connection = conn
-
-        conn.onDisconnect = { [weak self] error in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if self.connectionStatus == .connected {
-                    log.info("Companion link closed while MRP tunnel active — reconnecting")
-                    self.connection?.stopKeepAlive()
-                    self.connection?.stopTextInput()
-                    self.connection = nil
-                    self.textInputSessionUUID = nil
-                    self.sentText = ""
-                    self.reconnectCompanion()
-                    return
-                }
-            }
+        openCompanionLink(to: device) { [weak self] in
+            self?.startPairVerify(candidates: [credentials])
         }
 
-        conn.onFrame = { [weak self] frame in
-            self?.handleFrame(frame)
+        // A device that went away leaves the new link waiting indefinitely.
+        // Count that as a failed attempt so the retries can run out.
+        let conn = connection
+        CoreQueue.io.asyncAfter(deadline: .now() + Self.connectTimeout) { [weak self, weak conn] in
+            guard let self, let conn, self.connection === conn, !self.companionReady else { return }
+            log.warning("Companion reconnect timed out")
+            conn.disconnect()
+            self.handleCompanionLinkClosed(nil)
         }
-
-        conn.onConnect = { [weak self] in
-            self?.startPairVerify(credentials: credentials)
-        }
-        conn.connectToService(name: device.name)
     }
 
     private func performOrQueueCompanionCommand(_ command: @escaping () -> Void) {
-        if connectionStatus == .connected, connection != nil {
+        if readyConnection != nil {
             command()
             return
         }
 
-        pendingCompanionCommands.append(command)
+        let now = ProcessInfo.processInfo.systemUptime
+        pendingCompanionCommands.removeAll { now - $0.enqueuedAt > Self.pendingCommandLifetime }
+        pendingCompanionCommands.append(PendingCommand(enqueuedAt: now, run: command))
+        if pendingCompanionCommands.count > Self.maxPendingCommands {
+            pendingCompanionCommands.removeFirst(pendingCompanionCommands.count - Self.maxPendingCommands)
+        }
+
         guard ensureCompanionConnectionForPendingCommands() else {
             log.warning("Dropping queued command: no saved device available")
             pendingCompanionCommands.removeAll()
@@ -879,7 +1047,9 @@ public final class AppleTVManager {
     }
 
     private func ensureCompanionConnectionForPendingCommands() -> Bool {
-        if connectionStatus == .connected, connection != nil {
+        // A link is already up, being set up, or about to be retried — the
+        // queue is flushed when its session is ready.
+        if connection != nil || isReconnecting {
             return true
         }
         if connectionStatus == .connecting || connectionStatus == .pairing {
@@ -897,10 +1067,11 @@ public final class AppleTVManager {
     private func flushPendingCompanionCommands() {
         guard !pendingCompanionCommands.isEmpty else { return }
 
-        let commands = pendingCompanionCommands
+        let now = ProcessInfo.processInfo.systemUptime
+        let commands = pendingCompanionCommands.filter { now - $0.enqueuedAt <= Self.pendingCommandLifetime }
         pendingCompanionCommands.removeAll()
         for command in commands {
-            command()
+            command.run()
         }
     }
 
@@ -983,7 +1154,7 @@ public final class AppleTVManager {
     }
 
     public func fetchApps() {
-        connection?.fetchApps { [weak self] apps in
+        readyConnection?.fetchApps { [weak self] apps in
             DispatchQueue.main.async {
                 self?.installedApps = apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             }

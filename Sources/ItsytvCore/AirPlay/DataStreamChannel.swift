@@ -173,8 +173,8 @@ final class DataStreamChannel: HAPChannel {
             }
 
             let start = remaining.startIndex + bytesRead
-            guard remaining.count >= bytesRead + length else {
-                log.error("DataStream incomplete protobuf: need \(bytesRead + length), have \(remaining.count)")
+            guard length >= 0, length <= remaining.count - bytesRead else {
+                log.error("DataStream bad protobuf length \(length), have \(remaining.count - bytesRead)")
                 break
             }
 

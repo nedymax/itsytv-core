@@ -50,6 +50,11 @@ final class AirPlayControlChannel {
     private var activeRequest: PendingRequest?
     private var requestTimeout: DispatchWorkItem?
 
+    /// A host that is switched off leaves `NWConnection` in `.waiting` forever.
+    static let connectTimeout: TimeInterval = 10
+    /// Largest response body we will buffer. Real replies are a few kilobytes.
+    private static let maxBodyLength = 1024 * 1024
+
     var onDisconnect: ((Swift.Error?) -> Void)?
 
     // MARK: - Connect
@@ -62,11 +67,16 @@ final class AirPlayControlChannel {
         let conn = NWConnection(host: nwHost, port: nwPort, using: .tcp)
         self.connection = conn
 
+        // Whether `completion` has reported the outcome of connecting yet.
+        // Only touched on `ioQueue`.
+        var settled = false
+
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
             case .ready:
-                guard !self.didConnect else { return }
+                guard !self.didConnect, !settled else { return }
+                settled = true
                 self.didConnect = true
                 log.info("AirPlay control channel connected")
                 completion(.success(()))
@@ -75,7 +85,8 @@ final class AirPlayControlChannel {
                 let wrappedError = Error.connectionFailed(error.localizedDescription)
                 if self.didConnect {
                     self.onDisconnect?(wrappedError)
-                } else {
+                } else if !settled {
+                    settled = true
                     completion(.failure(wrappedError))
                 }
             case .cancelled:
@@ -88,6 +99,14 @@ final class AirPlayControlChannel {
         }
 
         conn.start(queue: ioQueue)
+
+        ioQueue.asyncAfter(deadline: .now() + Self.connectTimeout) { [weak conn] in
+            guard !settled else { return }
+            settled = true
+            log.error("AirPlay control channel timed out")
+            completion(.failure(Error.timeout))
+            conn?.cancel()
+        }
     }
 
     func disconnect() {
@@ -123,9 +142,14 @@ final class AirPlayControlChannel {
                         switch result {
                         case .failure(let error):
                             completion(.failure(error))
-                        case .success:
-                            log.info("AirPlay pair-verify complete")
-                            completion(.success(verify))
+                        case .success(let m4Data):
+                            do {
+                                try verify.checkM4(m4Data)
+                                log.info("AirPlay pair-verify complete")
+                                completion(.success(verify))
+                            } catch {
+                                completion(.failure(error))
+                            }
                         }
                     }
                 } catch {
@@ -146,7 +170,9 @@ final class AirPlayControlChannel {
             log.error("Failed to derive control channel keys")
             return false
         }
-        hapSession = HAPSession(outputKey: keys.output, inputKey: keys.input)
+        let session = HAPSession(outputKey: keys.output, inputKey: keys.input)
+        // The session is used on `ioQueue`; install it there.
+        ioQueue.sync { hapSession = session }
         log.info("AirPlay control channel encryption enabled")
         return true
     }
@@ -167,12 +193,13 @@ final class AirPlayControlChannel {
                 completion(.failure(error))
             case .success(let responseBody):
                 guard let plist = try? PropertyListSerialization.propertyList(from: responseBody, format: nil) as? [String: Any],
-                      let eventPort = plist["eventPort"] as? Int else {
+                      let eventPort = plist["eventPort"] as? Int,
+                      let port = UInt16(exactly: eventPort) else {
                     completion(.failure(Error.invalidResponse))
                     return
                 }
                 log.info("AirPlay event port: \(eventPort)")
-                completion(.success(UInt16(eventPort)))
+                completion(.success(port))
             }
         }
     }
@@ -204,12 +231,13 @@ final class AirPlayControlChannel {
                 guard let plist = try? PropertyListSerialization.propertyList(from: responseBody, format: nil) as? [String: Any],
                       let streams = plist["streams"] as? [[String: Any]],
                       let first = streams.first,
-                      let dataPort = first["dataPort"] as? Int else {
+                      let dataPort = first["dataPort"] as? Int,
+                      let port = UInt16(exactly: dataPort) else {
                     completion(.failure(Error.invalidResponse))
                     return
                 }
                 log.info("AirPlay data port: \(dataPort)")
-                completion(.success(UInt16(dataPort)))
+                completion(.success(port))
             }
         }
     }
@@ -229,21 +257,24 @@ final class AirPlayControlChannel {
     // MARK: - Feedback keep-alive
 
     func startFeedback() {
-        stopFeedback()
-        let timer = DispatchSource.makeTimerSource(queue: ioQueue)
-        timer.schedule(deadline: .now() + 2, repeating: 2)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.sendRTSPRequest(method: "POST", path: "/feedback", body: nil, extraHeaders: [:]) {
-                [weak self] result in
-                if case .failure(let error) = result {
-                    self?.onDisconnect?(error)
+        ioQueue.async { [weak self] in
+            guard let self, self.connection != nil else { return }
+            self.stopFeedback()
+            let timer = DispatchSource.makeTimerSource(queue: self.ioQueue)
+            timer.schedule(deadline: .now() + 2, repeating: 2)
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.sendRTSPRequest(method: "POST", path: "/feedback", body: nil, extraHeaders: [:]) {
+                    [weak self] result in
+                    if case .failure(let error) = result {
+                        self?.onDisconnect?(error)
+                    }
                 }
             }
+            timer.resume()
+            self.feedbackTimer = timer
+            log.info("AirPlay feedback keep-alive started")
         }
-        timer.resume()
-        feedbackTimer = timer
-        log.info("AirPlay feedback keep-alive started")
     }
 
     private func stopFeedback() {
@@ -394,7 +425,7 @@ final class AirPlayControlChannel {
                 completion(.failure(error))
             case .success(let data):
                 self.receiveBuffer.append(data)
-                if let response = self.parseHTTPResponse() {
+                if let response = Self.parseHTTPResponse(from: &self.receiveBuffer) {
                     completion(response)
                 } else {
                     // Need more data
@@ -441,7 +472,12 @@ final class AirPlayControlChannel {
 
     // MARK: - HTTP response parsing
 
-    private func parseHTTPResponse() -> Result<Data, Swift.Error>? {
+    /// Takes one response off the front of `receiveBuffer`. Returns nil until
+    /// a whole response is buffered, and a failure for one that can never
+    /// become valid, so the caller fails instead of waiting.
+    static func parseHTTPResponse(from receiveBuffer: inout Data) -> Result<Data, Swift.Error>? {
+        // Indexed from zero below, which a Data slice doesn't guarantee.
+        if receiveBuffer.startIndex != 0 { receiveBuffer = Data(receiveBuffer) }
         guard let headerEnd = findHeaderEnd(in: receiveBuffer) else { return nil }
 
         let headerData = Data(receiveBuffer[..<headerEnd])
@@ -458,7 +494,11 @@ final class AirPlayControlChannel {
         for line in lines {
             if line.lowercased().hasPrefix("content-length:") {
                 let value = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                contentLength = Int(value) ?? 0
+                guard let length = Int(value), (0...maxBodyLength).contains(length) else {
+                    receiveBuffer = Data()
+                    return .failure(Error.invalidResponse)
+                }
+                contentLength = length
             }
         }
 
@@ -574,7 +614,7 @@ final class AirPlayControlChannel {
         "rtsp://\(host)/\(rtspSessionID)"
     }
 
-    private func findHeaderEnd(in data: Data) -> Int? {
+    private static func findHeaderEnd(in data: Data) -> Int? {
         let pattern: [UInt8] = [0x0D, 0x0A, 0x0D, 0x0A] // \r\n\r\n
         guard data.count >= 4 else { return nil }
         for i in 0..<(data.count - 3) {

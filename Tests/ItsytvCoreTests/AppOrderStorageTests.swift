@@ -119,4 +119,38 @@ final class AppOrderStorageTests: XCTestCase {
         let result = AppOrderStorage.applyOrder(savedOrder: nil, apps: [], builtInBundleIDs: [])
         XCTAssertTrue(result.isEmpty)
     }
+
+    // MARK: - Moving a layout to a renamed device
+
+    func testMoveCarriesLayoutToNewDeviceID() {
+        let oldID = "move-test-old-\(UUID().uuidString)"
+        let newID = "move-test-new-\(UUID().uuidString)"
+        defer {
+            UserDefaults.standard.removeObject(forKey: "appOrder_\(oldID)")
+            UserDefaults.standard.removeObject(forKey: "appOrder_\(newID)")
+        }
+        let layout: [AppGridItemDTO] = [.app("com.third.Alpha"), .folder(id: "f1", name: "Games", apps: ["a", "b"])]
+        AppOrderStorage.save(deviceID: oldID, items: layout)
+
+        AppOrderStorage.move(from: oldID, to: newID)
+
+        XCTAssertEqual(AppOrderStorage.load(deviceID: newID), layout)
+        XCTAssertNil(AppOrderStorage.load(deviceID: oldID))
+    }
+
+    func testMoveKeepsAnExistingLayoutOnTheNewDeviceID() {
+        let oldID = "move-test-old-\(UUID().uuidString)"
+        let newID = "move-test-new-\(UUID().uuidString)"
+        defer {
+            UserDefaults.standard.removeObject(forKey: "appOrder_\(oldID)")
+            UserDefaults.standard.removeObject(forKey: "appOrder_\(newID)")
+        }
+        AppOrderStorage.save(deviceID: oldID, items: [.app("old")])
+        AppOrderStorage.save(deviceID: newID, items: [.app("new")])
+
+        AppOrderStorage.move(from: oldID, to: newID)
+
+        XCTAssertEqual(AppOrderStorage.load(deviceID: newID), [.app("new")])
+        XCTAssertNil(AppOrderStorage.load(deviceID: oldID))
+    }
 }

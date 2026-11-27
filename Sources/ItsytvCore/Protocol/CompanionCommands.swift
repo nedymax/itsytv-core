@@ -42,7 +42,7 @@ extension CompanionConnection {
     /// Send a single button press (down + up) with configurable hold duration.
     func pressButton(_ button: CompanionButton, holdDuration: TimeInterval = 0.05, completion: ((Swift.Error?) -> Void)? = nil) {
         sendButtonDown(button)
-        DispatchQueue.global().asyncAfter(deadline: .now() + holdDuration) { [weak self] in
+        CoreQueue.io.asyncAfter(deadline: .now() + holdDuration) { [weak self] in
             self?.sendButtonUp(button, completion: completion)
         }
     }
@@ -50,11 +50,11 @@ extension CompanionConnection {
     /// Send a double-tap: two rapid press/release cycles.
     func doubleTapButton(_ button: CompanionButton, completion: ((Swift.Error?) -> Void)? = nil) {
         sendButtonDown(button)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        CoreQueue.io.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             self?.sendButtonUp(button)
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            CoreQueue.io.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 self?.sendButtonDown(button)
-                DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                CoreQueue.io.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                     self?.sendButtonUp(button, completion: completion)
                 }
             }
@@ -64,7 +64,7 @@ extension CompanionConnection {
     /// Send a hold press: down, wait 1 second, up.
     func holdButton(_ button: CompanionButton, duration: TimeInterval = 1.0, completion: ((Swift.Error?) -> Void)? = nil) {
         sendButtonDown(button)
-        DispatchQueue.global().asyncAfter(deadline: .now() + duration) { [weak self] in
+        CoreQueue.io.asyncAfter(deadline: .now() + duration) { [weak self] in
             self?.sendButtonUp(button, completion: completion)
         }
     }
@@ -248,18 +248,18 @@ extension CompanionConnection {
         durationMs: Int = 250,
         completion: ((Swift.Error?) -> Void)? = nil
     ) {
-        log.warning("swipe: (\(startX),\(startY)) → (\(endX),\(endY)) duration=\(durationMs)ms")
+        log.debug("swipe: (\(startX),\(startY)) → (\(endX),\(endY)) duration=\(durationMs)ms")
         sendTouchEvent(x: startX, y: startY, phase: .press)
 
         let stepMs = 16 // ~60fps, matching pyatv
-        let steps = durationMs / stepMs
+        let steps = max(1, durationMs / stepMs)
 
         for i in 1...steps {
             let fraction = Double(i) / Double(steps)
             let cx = Int64(Double(startX) + fraction * Double(endX - startX))
             let cy = Int64(Double(startY) + fraction * Double(endY - startY))
 
-            DispatchQueue.global().asyncAfter(deadline: .now() + Double(i * stepMs) / 1000.0) { [weak self] in
+            CoreQueue.io.asyncAfter(deadline: .now() + Double(i * stepMs) / 1000.0) { [weak self] in
                 if i < steps {
                     self?.sendTouchEvent(x: cx, y: cy, phase: .hold)
                 } else {

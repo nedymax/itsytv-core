@@ -45,6 +45,8 @@ enum TLV8 {
     }
 
     static func decode(_ data: Data) -> [(Tag, Data)] {
+        // Indexed from zero below, which a Data slice doesn't guarantee.
+        let data = data.startIndex == 0 ? data : Data(data)
         var merged: [(tag: Tag, data: Data)] = []
         var offset = 0
         while offset + 1 < data.count {

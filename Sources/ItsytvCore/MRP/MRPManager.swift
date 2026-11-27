@@ -9,6 +9,8 @@ private let log = CoreLog(category: "MRP")
 /// Transport encryption is handled by AirPlayMRPTunnel at the AirPlay layer.
 /// MRP-level pair-verify is NOT needed when tunneled over AirPlay (pyatv confirms
 /// the MRP service has no credentials in this case).
+///
+/// Use from the main thread; the tunnel delivers its callbacks there too (`CoreQueue`).
 @Observable
 public final class MRPManager {
     public var nowPlaying: NowPlayingState?
@@ -159,7 +161,7 @@ public final class MRPManager {
         let trailer = Data([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00])
 
         let eventData = absTime + padding + payload + trailer
-        log.error("sendHidEvent: page=\(usagePage) usage=\(usage) down=\(down) bytes=\(eventData.count) hex=\(eventData.map { String(format: "%02x", $0) }.joined())")
+        log.debug("sendHidEvent: page=\(usagePage) usage=\(usage) down=\(down) bytes=\(eventData.count)")
 
         var event = MRP_SendHIDEventMessage()
         event.hidEventData = eventData
@@ -178,7 +180,7 @@ public final class MRPManager {
     /// followed by a GENERIC_MESSAGE flush to reset protocol state.
     /// Without the flush, subsequent button presses can break.
     public func toggleMute() {
-        log.error("toggleMute called, tunnel connected: \(tunnel != nil)")
+        log.debug("toggleMute called, tunnel connected: \(tunnel != nil)")
         sendHidEvent(usagePage: 0x000C, usage: 0x00E2, down: true)
         sendHidEvent(usagePage: 0x000C, usage: 0x00E2, down: false)
 
@@ -187,7 +189,7 @@ public final class MRPManager {
         var flush = MRP_ProtocolMessage()
         flush.type = .genericMessage
         sendAndReceive(&flush) { _ in
-            log.error("toggleMute flush complete")
+            log.debug("toggleMute flush complete")
         }
     }
 
@@ -248,7 +250,7 @@ public final class MRPManager {
         tunnel?.send(message)
 
         // Timeout after 5 seconds
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
+        CoreQueue.io.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self else { return }
             self.responseLock.lock()
             let handler = self.pendingResponses.removeValue(forKey: identifier)

@@ -12,6 +12,9 @@ final class DeviceDiscovery: NSObject {
     private var services: [String: NetService] = [:]
     private var devices: [String: AppleTVDevice] = [:]
     private var retryTimer: Timer?
+    /// Devices carried across a pause that the network hasn't confirmed since.
+    private var unconfirmed: Set<String> = []
+    private var pruneTimer: Timer?
 
     func start(onChange: @escaping ([AppleTVDevice]) -> Void) {
         self.onChange = onChange
@@ -28,8 +31,41 @@ final class DeviceDiscovery: NSObject {
     func pause() {
         retryTimer?.invalidate()
         retryTimer = nil
+        pruneTimer?.invalidate()
+        pruneTimer = nil
+        unconfirmed = []
         browser?.stop()
         browser = nil
+    }
+
+    /// Undo `pause()`. Nothing told us which devices left while we weren't
+    /// browsing, so the ones we kept are dropped unless they show up again.
+    func resume() {
+        guard onChange != nil else { return }
+        if browser == nil {
+            unconfirmed = Set(devices.keys)
+            startBrowsing()
+            pruneTimer?.invalidate()
+            pruneTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
+                self?.pruneUnconfirmed()
+            }
+        }
+        if retryTimer == nil {
+            startRetryLoop()
+        }
+    }
+
+    private func pruneUnconfirmed() {
+        pruneTimer = nil
+        let gone = unconfirmed
+        unconfirmed = []
+        guard !gone.isEmpty else { return }
+        for name in gone {
+            log.info("Dropping stale device: \(name)")
+            services.removeValue(forKey: name)
+            devices.removeValue(forKey: name)
+        }
+        notifyChange()
     }
 
     func stop() {
@@ -178,6 +214,7 @@ final class DeviceDiscovery: NSObject {
 extension DeviceDiscovery: NetServiceBrowserDelegate {
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         log.info("Found service: \(service.name)")
+        unconfirmed.remove(service.name)
         services[service.name] = service
         service.delegate = self
         service.resolve(withTimeout: 5.0)

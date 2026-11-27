@@ -60,6 +60,15 @@ class HAPChannel {
         }
 
         conn.start(queue: ioQueue)
+
+        // A host that is switched off leaves the connection waiting forever.
+        ioQueue.asyncAfter(deadline: .now() + AirPlayControlChannel.connectTimeout) { [weak self, weak conn] in
+            guard let self, !self.didConnect, !self.didDisconnect else { return }
+            self.didDisconnect = true
+            log.error("HAPChannel connect timed out")
+            completion(.failure(AirPlayControlChannel.Error.timeout))
+            conn?.cancel()
+        }
     }
 
     func disconnect() {

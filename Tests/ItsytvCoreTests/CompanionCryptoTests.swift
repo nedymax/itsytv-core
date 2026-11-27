@@ -89,4 +89,18 @@ final class CompanionCryptoTests: XCTestCase {
         let decrypted = try receiver.decrypt(ciphertext, aad: aad)
         XCTAssertEqual(decrypted, plaintext)
     }
+
+    // MARK: - Failed decrypts
+
+    func testFailedDecryptDoesNotConsumeTheNonce() throws {
+        let keys = makeKeyPair()
+        let sender = CompanionCrypto(encryptKey: keys.encrypt, decryptKey: keys.decrypt)
+        let receiver = CompanionCrypto(encryptKey: keys.decrypt, decryptKey: keys.encrypt)
+        let aad = Data([0x08, 0x00, 0x00, 0x05])
+
+        XCTAssertThrowsError(try receiver.decrypt(Data(count: 21), aad: aad))
+
+        let ciphertext = try sender.encrypt(Data("hello".utf8), aad: aad)
+        XCTAssertEqual(try receiver.decrypt(ciphertext, aad: aad), Data("hello".utf8))
+    }
 }
