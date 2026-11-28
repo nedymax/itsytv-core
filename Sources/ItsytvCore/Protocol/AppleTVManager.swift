@@ -303,6 +303,7 @@ public final class AppleTVManager {
     /// The Apple TV or the network closed the current companion link.
     private func handleCompanionLinkClosed(_ error: Swift.Error?) {
         connection = nil
+        companionLinkReady = false
         textInputSessionUUID = nil
         sentText = ""
         pendingPairVerify = nil
