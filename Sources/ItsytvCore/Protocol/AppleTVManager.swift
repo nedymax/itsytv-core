@@ -160,6 +160,10 @@ public final class AppleTVManager {
     private static let stableLinkInterval: TimeInterval = 10
     private static let connectTimeout: TimeInterval = 15
 
+    static func connectAttemptShouldExpire(status: ConnectionStatus) -> Bool {
+        status == .connecting
+    }
+
     /// Stored pairings whose Bonjour name is not on the network. If the Apple TV
     /// we are connecting to proves it holds one of them, it was renamed.
     private var renameCandidates: [(deviceID: String, credentials: HAPCredentials)] = []
@@ -282,7 +286,10 @@ public final class AppleTVManager {
     }
 
     private func startPairSetup(with device: AppleTVDevice) {
-        connectionStatus = .connecting
+        // Show the PIN entry as soon as a fresh pairing starts. Waiting for M2
+        // leaves the menu stuck on “Connecting…” and the connect timeout can
+        // win before the Apple TV sends its challenge.
+        connectionStatus = .pairing
         openCompanionLink(to: device) { [weak self] in
             guard let self, let conn = self.connection else { return }
             let setup = PairSetup(connection: conn)
@@ -312,7 +319,7 @@ public final class AppleTVManager {
 
         // Once we hold credentials the link closing is expected — the Apple TV
         // drops it when idle and MRP carries on over the AirPlay tunnel.
-        if currentCredentials != nil {
+        if currentCredentials != nil, companionReady || isReconnecting {
             log.info("Companion link closed while session active — reconnecting")
             scheduleCompanionReconnect()
             return
@@ -330,7 +337,9 @@ public final class AppleTVManager {
     private func scheduleConnectTimeout() {
         let session = sessionID
         CoreQueue.io.asyncAfter(deadline: .now() + Self.connectTimeout) { [weak self] in
-            guard let self, self.sessionID == session, self.connectionStatus == .connecting else { return }
+            guard let self, self.sessionID == session,
+                  Self.connectAttemptShouldExpire(status: self.connectionStatus),
+                  !self.isReconnecting else { return }
             log.warning("Connect timed out")
             self.fail(with: Message.unreachable(self.connectedDeviceName))
         }
