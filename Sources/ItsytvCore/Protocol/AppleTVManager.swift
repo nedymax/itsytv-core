@@ -127,6 +127,7 @@ public final class AppleTVManager {
     /// then the link must not carry commands: they would go out unencrypted.
     private var companionReady = false
     private var companionReadySince: TimeInterval = 0
+    private var companionLinkReady = false
     private var readyConnection: CompanionConnection? { companionReady ? connection : nil }
 
     /// Bumped on every connect and disconnect so delayed work can tell that the
@@ -160,8 +161,8 @@ public final class AppleTVManager {
     private static let stableLinkInterval: TimeInterval = 10
     private static let connectTimeout: TimeInterval = 15
 
-    static func connectAttemptShouldExpire(status: ConnectionStatus) -> Bool {
-        status == .connecting
+    static func connectAttemptShouldExpire(status: ConnectionStatus, linkReady: Bool) -> Bool {
+        status == .connecting && !linkReady
     }
 
     /// Stored pairings whose Bonjour name is not on the network. If the Apple TV
@@ -276,6 +277,7 @@ public final class AppleTVManager {
         }
         conn.onConnect = { [weak self, weak conn] in
             guard let self, let conn, self.connection === conn else { return }
+            self.companionLinkReady = true
             onConnect()
         }
         conn.onLocalNetworkDenied = { [weak self, weak conn] in
@@ -325,6 +327,12 @@ public final class AppleTVManager {
             return
         }
 
+        if currentCredentials != nil {
+            log.info("Companion link closed during initial verification — retrying")
+            scheduleCompanionReconnect()
+            return
+        }
+
         if let error {
             fail(with: error.localizedDescription)
         } else {
@@ -338,7 +346,10 @@ public final class AppleTVManager {
         let session = sessionID
         CoreQueue.io.asyncAfter(deadline: .now() + Self.connectTimeout) { [weak self] in
             guard let self, self.sessionID == session,
-                  Self.connectAttemptShouldExpire(status: self.connectionStatus),
+                  Self.connectAttemptShouldExpire(
+                      status: self.connectionStatus,
+                      linkReady: self.companionLinkReady
+                  ),
                   !self.isReconnecting else { return }
             log.warning("Connect timed out")
             self.fail(with: Message.unreachable(self.connectedDeviceName))
@@ -372,6 +383,7 @@ public final class AppleTVManager {
         connection?.disconnect()
         connection = nil
         companionReady = false
+        companionLinkReady = false
         connectionStatus = .disconnected
         connectedDeviceName = nil
         connectedDevice = nil
